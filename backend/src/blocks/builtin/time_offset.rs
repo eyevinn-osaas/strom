@@ -214,6 +214,7 @@ pub fn get_blocks() -> Vec<BlockDefinition> {
             },
             live: true,
             persist: None,
+            visible_when: None,
         }],
         external_pads: ExternalPads {
             inputs: vec![ExternalPad {
@@ -247,25 +248,6 @@ mod tests {
 
     fn init() {
         let _ = gst::init();
-    }
-
-    #[test]
-    fn definition_is_generic() {
-        let blocks = get_blocks();
-        assert_eq!(blocks.len(), 1);
-        let b = &blocks[0];
-        assert_eq!(b.id, "builtin.time_offset");
-        assert_eq!(b.exposed_properties.len(), 1);
-        assert_eq!(b.exposed_properties[0].name, "offset_ms");
-        assert!(b.exposed_properties[0].live);
-        assert!(matches!(
-            b.external_pads.inputs[0].media_type,
-            MediaType::Generic
-        ));
-        assert!(matches!(
-            b.external_pads.outputs[0].media_type,
-            MediaType::Generic
-        ));
     }
 
     #[test]

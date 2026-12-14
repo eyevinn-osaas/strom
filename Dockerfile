@@ -1,8 +1,8 @@
-# Dockerfile for Strom - Ubuntu 25.10 (Questing)-based multi-stage build with Zig cross-compilation
+# Dockerfile for Strom - Ubuntu 26.04 LTS (Resolute)-based multi-stage build with Zig cross-compilation
 
 # Stage 1: Frontend builder - Build WASM frontend on native platform
 # IMPORTANT: Always build on native platform - WASM output is platform-independent!
-FROM --platform=$BUILDPLATFORM ubuntu:questing AS frontend-builder
+FROM --platform=$BUILDPLATFORM ubuntu:26.04 AS frontend-builder
 WORKDIR /app
 
 # Get native build platform architecture
@@ -66,7 +66,7 @@ RUN --mount=type=secret,id=aws_access_key_id \
 
 # Stage 2: Backend builder - Build backend with Zig cross-compilation support
 # IMPORTANT: Must run on BUILD platform for cross-compilation tools (Zig) to work
-FROM --platform=$BUILDPLATFORM ubuntu:questing AS backend-builder
+FROM --platform=$BUILDPLATFORM ubuntu:26.04 AS backend-builder
 WORKDIR /app
 
 # Get build and target platform info for cross-compilation detection
@@ -115,10 +115,10 @@ RUN if [ "$BUILDPLATFORM" != "$TARGETPLATFORM" ] && [ "$TARGETARCH" = "arm64" ];
         x86_64) echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea" ;; \
         aarch64) echo "041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556" ;; \
     esac) && \
-    CZB_VERSION="0.22.3" && \
+    CZB_VERSION="0.23.4" && \
     CZB_SHA256=$(case ${ZIG_ARCH} in \
-        x86_64) echo "6a014d41ba41ca4b69ca4c4819b9f78a41b0197b5d486904e31c1244e3686190" ;; \
-        aarch64) echo "6f86a78cf8be222ac08a68a944ffd8a1ef9d455c504097f0ffbd8bcfbe434a55" ;; \
+        x86_64) echo "6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59" ;; \
+        aarch64) echo "25cf2cdc6cde848b33a761ff2cf46d1efe6ba7e1adfc4b6f3ee2d570cacb5419" ;; \
     esac) && \
     ZIG_TARBALL="zig-linux-${ZIG_ARCH}-${ZIG_VERSION}.tar.xz" && \
     # Prefer community mirror (faster, not throttled); fall back to upstream
@@ -151,10 +151,10 @@ RUN if [ "$BUILDPLATFORM" != "$TARGETPLATFORM" ] && [ "$TARGETARCH" = "arm64" ];
     # Block ARM64 Python packages (critical - prevents apt from removing amd64 Python!)
     mkdir -p /etc/apt/preferences.d && \
     printf 'Package: python3*:arm64\nPin: release *\nPin-Priority: -1\n' > /etc/apt/preferences.d/block-arm64-python && \
-    # Add ARM64 package sources from Ubuntu ports (questing = 25.10)
-    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports questing main universe" > /etc/apt/sources.list.d/arm64-cross.list && \
-    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports questing-updates main universe" >> /etc/apt/sources.list.d/arm64-cross.list && \
-    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports questing-security main universe" >> /etc/apt/sources.list.d/arm64-cross.list && \
+    # Add ARM64 package sources from Ubuntu ports (resolute = 26.04)
+    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports resolute main universe" > /etc/apt/sources.list.d/arm64-cross.list && \
+    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports resolute-updates main universe" >> /etc/apt/sources.list.d/arm64-cross.list && \
+    echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports resolute-security main universe" >> /etc/apt/sources.list.d/arm64-cross.list && \
     apt-get update && \
     # Install ARM64 GStreamer development libraries
     apt-get install -y --no-install-recommends \
@@ -187,8 +187,18 @@ COPY . .
 # Note: Trunk.toml puts output in ../backend/dist relative to frontend/
 COPY --from=frontend-builder /app/backend/dist backend/dist
 
-# Build the backend (headless - no native GUI needed in Docker) and MCP server
+# Build the backend (headless - no native GUI needed in Docker)
 ENV RUST_BACKTRACE=1
+
+# Git provenance for /api/version and --version-info. The build context has no .git/
+# (see .dockerignore), so build.rs cannot shell out to git here and takes these instead.
+# Declared immediately before the build so an earlier layer is not invalidated per commit.
+ARG GIT_HASH
+ARG GIT_TAG
+ARG GIT_BRANCH
+ENV GIT_HASH=${GIT_HASH} \
+    GIT_TAG=${GIT_TAG} \
+    GIT_BRANCH=${GIT_BRANCH}
 
 # Cross-compilation: Use cargo-zigbuild with glibc 2.36 targeting (Raspberry Pi compatible)
 # Native compilation: Use regular cargo build
@@ -211,7 +221,7 @@ RUN --mount=type=secret,id=aws_access_key_id \
     export PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig && \
     export AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR=/usr/lib/aarch64-linux-gnu && \
     # Use C17 standard to avoid glibc 2.38+ C23 symbols (__isoc23_sscanf, __isoc23_strtol) \
-    # that aws-lc-sys would otherwise use when built on Ubuntu 25.10 \
+    # that aws-lc-sys would otherwise use when built on Ubuntu 26.04 \
     # CFLAGS/CXXFLAGS for regular builds, CMAKE_C_FLAGS/CMAKE_CXX_FLAGS for CMake (aws-lc-sys) \
     export CFLAGS="-std=gnu17 -I/usr/include -I/usr/include/aarch64-linux-gnu" && \
     export CXXFLAGS="-std=gnu++17" && \
@@ -219,20 +229,17 @@ RUN --mount=type=secret,id=aws_access_key_id \
     export CMAKE_CXX_FLAGS="-std=gnu++17" && \
     export RUSTFLAGS="-L /usr/lib/aarch64-linux-gnu" && \
     cargo zigbuild --release --package strom --no-default-features --features no-gui,efp --target aarch64-unknown-linux-gnu.2.36 && \
-    cargo zigbuild --release --package strom-mcp-server --target aarch64-unknown-linux-gnu.2.36 && \
-    # Move binaries to expected location (cargo-zigbuild puts them in target/aarch64-unknown-linux-gnu/release)
+    # Move the binary to expected location (cargo-zigbuild puts it in target/aarch64-unknown-linux-gnu/release)
     mkdir -p target/release && \
-    cp target/aarch64-unknown-linux-gnu/release/strom target/release/strom && \
-    cp target/aarch64-unknown-linux-gnu/release/strom-mcp-server target/release/strom-mcp-server; \
+    cp target/aarch64-unknown-linux-gnu/release/strom target/release/strom; \
 else \
     echo "==> Native build for $TARGETPLATFORM"; \
-    cargo build --release --package strom --features no-gui,efp && \
-    cargo build --release --package strom-mcp-server; \
+    cargo build --release --package strom --features no-gui,efp; \
 fi && \
     { command -v sccache >/dev/null && [ -n "$RUSTC_WRAPPER" ] && sccache --show-stats || true; }
 
-# Stage 3: Runtime - Minimal runtime image with Ubuntu 25.10 (questing) for GStreamer 1.26
-FROM ubuntu:questing AS runtime
+# Stage 3: Runtime - Minimal runtime image with Ubuntu 26.04 LTS (resolute) for GStreamer 1.28
+FROM ubuntu:26.04 AS runtime
 WORKDIR /app
 
 # TARGETARCH is set automatically by docker buildx (e.g. amd64, arm64).
@@ -241,19 +248,28 @@ ARG TARGETARCH
 
 # Install GStreamer runtime dependencies
 # Note: Ubuntu Plucky (25.04) reached EOL before the nvcodec fix (Bug #2109413) was released.
-# Ubuntu Questing (25.10) includes the fix in gstreamer1.0-plugins-bad 1.26.3+.
+# Ubuntu Questing (25.10) was the first release with the fix (gstreamer1.0-plugins-bad 1.26.3+);
+# Ubuntu 26.04 ships plugins-bad 1.28, which includes it.
 #
 # IMPORTANT: gstreamer1.0-gl and EGL/GBM libraries are required for CUDA-GL interop:
 # - gstreamer1.0-gl: GL plugins (glupload, gldownload, glcolorconvert)
 # - libegl1, libegl-mesa0, libgbm1: Headless EGL/GBM rendering (no X11 required)
+# - libgles2: libGLESv2.so.2, where GStreamer GL looks up GL functions on EGL.
+#   Without it glupload fails with "glGetString not defined" and GPU flows
+#   that go through GL fail. Ubuntu 25.10 pulled it in as a dependency;
+#   26.04 does not.
 # - libgl1-mesa-dri: Mesa DRI drivers for software fallback
 # The nvidia-container-toolkit mounts NVIDIA GL libraries at runtime via --gpus all
+#
+# gsettings-desktop-schemas: souphttpsrc asks GIO for the system proxy, and
+# GIO aborts the process when the org.gnome.system.proxy schema is missing.
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
         libgstreamer1.0-0 \
         libgstreamer-plugins-base1.0-0 \
         gstreamer1.0-plugins-base \
         gstreamer1.0-plugins-good \
+        gsettings-desktop-schemas \
         libgstreamer-plugins-bad1.0-0 \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-ugly \
@@ -264,6 +280,7 @@ RUN apt-get update && apt-get install -y \
         libegl1 \
         libegl-mesa0 \
         libgbm1 \
+        libgles2 \
         libgl1-mesa-dri \
         graphviz \
         ca-certificates \
@@ -274,21 +291,83 @@ RUN apt-get update && apt-get install -y \
 # Override the distro-shipped decklink plugin with our patched build, which
 # adds the `capture-group` property to decklinkvideosrc for synchronized
 # capture group support (see tools/patched-gstreamer-plugins/README.md).
-# The patched .so is forward-ABI-compatible with the runtime gstreamer 1.26
+# The patched .so is forward-ABI-compatible with the runtime gstreamer 1.28
 # in this image because it was built against the 1.22 ABI.
 ARG PATCHED_PLUGINS_TAG=patched-plugins-v1.0-gst1.22.12
 ARG PATCHED_PLUGINS_REPO=Eyevinn/strom
+# Pin each artifact by digest. A GitHub release asset can be replaced in place,
+# so fetching by tag alone means a substituted .so would be written straight
+# into a system library path and loaded into the strom process, with nothing in
+# the build failing. Download to a temporary path, verify, then install.
+ARG PATCHED_DECKLINK_SHA256_AMD64=ffdcb4f89e3fd91deb1926bbca57adf02d67e89a8db1c265a62f5d4885a69e5b
+ARG PATCHED_DECKLINK_SHA256_ARM64=75309b22382e834f3caa25b9e177120f56826bdde231a00d66dd54866d3a090b
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && case "${TARGETARCH}" in \
+         amd64) expected="${PATCHED_DECKLINK_SHA256_AMD64}" ;; \
+         arm64) expected="${PATCHED_DECKLINK_SHA256_ARM64}" ;; \
+         *) echo "No pinned libgstdecklink digest for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
     && curl -fsSL \
         "https://github.com/${PATCHED_PLUGINS_REPO}/releases/download/${PATCHED_PLUGINS_TAG}/libgstdecklink-linux-${TARGETARCH}.so" \
-        -o "/usr/lib/$(uname -m)-linux-gnu/gstreamer-1.0/libgstdecklink.so" \
+        -o /tmp/libgstdecklink.so \
+    && echo "${expected}  /tmp/libgstdecklink.so" | sha256sum -c - \
+    && install -m 0644 /tmp/libgstdecklink.so \
+        "/usr/lib/$(uname -m)-linux-gnu/gstreamer-1.0/libgstdecklink.so" \
+    && rm -f /tmp/libgstdecklink.so \
     && apt-get remove -y curl \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy the compiled binaries from backend-builder to /app
+# Override the distro-shipped mpegtsdemux plugin with 1.28.2 plus upstream
+# a972093b ("Improve PTS rollover handling in ignore-pcr mode", in 1.28.5+).
+# Without it, tsdemux in ignore-pcr mode (as hlsdemux2 runs it) puts every
+# timestamp after a 33-bit PTS wrap 26.5 h ahead, and a live MPEG-TS HLS
+# Media Player freezes once per 26.5 h with no error. Drop this step once the
+# distro ships 1.28.5 or later; the check below keeps passing either way.
+ARG PATCHED_MPEGTSDEMUX_TAG=patched-plugins-mpegtsdemux-v1.0-gst1.28.2
+ARG PATCHED_MPEGTSDEMUX_SHA256_AMD64=e8f601a330b3b93e96a29b74ecfc359eb44d013706e2a69d4af8aa7608334846
+ARG PATCHED_MPEGTSDEMUX_SHA256_ARM64=56777824177152388db9c15a6caf76bb511b8385a481b56fbfa02b757a2ed682
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && case "${TARGETARCH}" in \
+         amd64) expected="${PATCHED_MPEGTSDEMUX_SHA256_AMD64}" ;; \
+         arm64) expected="${PATCHED_MPEGTSDEMUX_SHA256_ARM64}" ;; \
+         *) echo "No pinned libgstmpegtsdemux digest for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL \
+        "https://github.com/${PATCHED_PLUGINS_REPO}/releases/download/${PATCHED_MPEGTSDEMUX_TAG}/libgstmpegtsdemux-linux-${TARGETARCH}.so" \
+        -o /tmp/libgstmpegtsdemux.so \
+    && echo "${expected}  /tmp/libgstmpegtsdemux.so" | sha256sum -c - \
+    && install -m 0644 /tmp/libgstmpegtsdemux.so \
+        "/usr/lib/$(uname -m)-linux-gnu/gstreamer-1.0/libgstmpegtsdemux.so" \
+    && rm -f /tmp/libgstmpegtsdemux.so \
+    && apt-get remove -y curl \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+
+# Fail the image build if tsdemux still jumps an epoch at a PTS wrap. The
+# file is upstream's test for a972093b: 2 s of H.264 + AAC across the wrap.
+# tsparse timestamps the input, which puts tsdemux on its ignore-pcr path.
+# Unfixed (1.28.2) the largest step between buffers is ~95443 s; fixed, ~33 ms.
+# The plugin registry goes to a tmpfs that is not kept in the image: a registry
+# written here, on a build host without a GPU, records nvcodec with no
+# elements, and GStreamer does not rescan an unchanged plugin at runtime.
+RUN --mount=type=bind,source=tools/patched-gstreamer-plugins/testdata/test_pcr_rollover.ts,target=/tmp/test_pcr_rollover.ts \
+    --mount=type=tmpfs,target=/tmp/gst-registry \
+    GST_REGISTRY=/tmp/gst-registry/registry.bin \
+    gst-launch-1.0 -v filesrc location=/tmp/test_pcr_rollover.ts \
+        ! tsparse set-timestamps=true ! tsdemux ignore-pcr=true \
+        ! fakesink silent=false sync=false 2>&1 \
+    | grep -o 'pts: [0-9:.]*' \
+    | awk '{ split($2, a, ":"); t = a[1] * 3600 + a[2] * 60 + a[3]; \
+             if (n++) { d = t - p; if (d < 0) d = -d; if (d > m) m = d }; p = t } \
+           END { printf "tsdemux PTS wrap check: %d buffers, largest step %.3f s\n", n, m; \
+                 if (n < 30 || m > 0.1) { print "tsdemux does not handle the PTS wrap in ignore-pcr mode" > "/dev/stderr"; exit 1 } }' \
+    && if [ -e /root/.cache/gstreamer-1.0 ]; then \
+         echo "A GStreamer registry was baked into the image; GPU plugins would stay unregistered at runtime" >&2; exit 1; \
+       fi
+
+# Copy the compiled binary from backend-builder to /app
 COPY --from=backend-builder /app/target/release/strom /app/strom
-COPY --from=backend-builder /app/target/release/strom-mcp-server /app/strom-mcp-server
 
 # Copy setup scripts for optional host/container configuration (NDI, NVIDIA, etc.)
 COPY scripts/setup /app/scripts/setup
@@ -300,6 +379,24 @@ ENV STROM_DATA_DIR=/data
 
 # Enable all NVIDIA driver capabilities (needed for NVENC/NVDEC video encoding/decoding)
 ENV NVIDIA_DRIVER_CAPABILITIES=all
+
+# Kubernetes device plugins that run without the NVIDIA container toolkit
+# mount the whole driver at /usr/local/nvidia (lib64/, bin/) and expect the
+# image to search there, as NVIDIA's CUDA images do. The directory is mounted
+# at runtime, so an ld.so.conf.d entry would not help: the ldconfig cache is
+# built when the image is, with the directory empty. With the toolkit the
+# driver lands in the standard directories and /usr/local/nvidia does not
+# exist; the dynamic linker and the shell skip a missing directory.
+# No trailing ":$LD_LIBRARY_PATH": the base image sets none, and an empty
+# element means the current directory. strom-full prepends its CEF dir.
+# The bin dir is appended, not prepended: nvidia-smi exists nowhere else in
+# the image, and a host mount must not shadow the image's own tools.
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64
+ENV PATH=$PATH:/usr/local/nvidia/bin
+# Guard: fail the build if LD_LIBRARY_PATH gains an empty element (the
+# current directory) or loses the device plugin's driver dir (#1267).
+RUN case ":$LD_LIBRARY_PATH:" in *::*) echo "LD_LIBRARY_PATH has an empty element: $LD_LIBRARY_PATH" >&2; exit 1;; esac \
+    && case ":$LD_LIBRARY_PATH:" in *:/usr/local/nvidia/lib64:*) ;; *) echo "LD_LIBRARY_PATH lacks /usr/local/nvidia/lib64: $LD_LIBRARY_PATH" >&2; exit 1;; esac
 
 # Headless GStreamer GL configuration for CUDA-GL interop
 # GST_GL_WINDOW=egl-device: Use EGL device extension - direct GPU access without display server

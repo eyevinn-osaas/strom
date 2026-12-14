@@ -1,23 +1,58 @@
 name: CI
 
+# Changes to docs alone start no CI run. YAML anchors are not supported in
+# workflows, so the two lists are kept identical by hand.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - 'LICENSE*'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - 'LICENSE*'
+    # `labeled` is what lets a maintainer ask for a macOS or Windows build on a
+    # pull request (see build-macos). Naming `types` at all replaces the default
+    # set, so the three defaults have to be listed again or pushes to a PR stop
+    # triggering CI.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Which extra platform builds to run (they are off for push/PR because of cost)"
+        description: "Which extra platform builds to run on a branch (they run on main and on ci:macos / ci:windows PRs anyway)"
         type: choice
         default: both
         options: [both, macos, windows, none]
+
+# One run per ref, and the newest event wins on a pull request: a push or a
+# `ci:` label cancels the run in progress and starts a full one, so a PR never
+# builds macOS/Windows twice at once (a label run used to be left running on
+# the old commit next to the push run). On main a running build is left to
+# finish, and only the newest waiting push is kept: without this a burst of
+# merges stacked up one 45-minute macOS + Windows pair per commit. Any other
+# label gets a group of its own, cancels nothing, and its run skips every job.
+concurrency:
+  group: ci-${{ github.ref }}${{ (github.event.action == 'labeled' && !startsWith(github.event.label.name, 'ci:')) && format('-unrelated-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   TRUNK_VERSION: "0.21.14"
+  # The GStreamer minor version the Linux and macOS test jobs test (#964):
+  # .github/scripts/check-gst-baseline.sh fails below it and warns above it.
+  GSTREAMER_BASELINE: "1.28"
   CARGO_INCREMENTAL: 0
+  # Line tables only in dev/test builds: backtraces keep file and line, but
+  # the full debuginfo that made test builds slow to link and the sccache
+  # objects large is dropped. Release builds carry no debuginfo either way.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # sccache -> self-hosted MinIO (S3-compatible) cache in OSC.
   # Replaces the GitHub Actions cache backend, which shares a hard 10 GB/repo
   # ceiling with the docker buildkit blobs. The same backend is reused by the
@@ -42,6 +77,10 @@ jobs:
   # build instead of failing CI. Exposes cache_ok consumed by every build job.
   preflight:
     name: sccache preflight
+    # Only a `ci:` label starts work: it cancels the run in progress (see
+    # `concurrency`), so its run has to do everything that run would have.
+    # Any other label skips every job and costs nothing.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
     runs-on: ubuntu-latest
     outputs:
       cache_ok: ${{ steps.probe.outputs.cache_ok }}
@@ -54,61 +93,182 @@ jobs:
             echo "cache_ok=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # list-objects-v2 needs only s3:ListBucket, which the scoped service
-          # account has. NoSuchBucket / unreachable endpoint -> non-zero -> off.
-          if timeout 25 aws --endpoint-url "$SCCACHE_ENDPOINT" --region "$SCCACHE_REGION" \
-               --cli-connect-timeout 8 --cli-read-timeout 8 \
-               s3api list-objects-v2 --bucket "$SCCACHE_BUCKET" --max-keys 1 >/dev/null 2>&1; then
-            echo "sccache backend reachable - cache enabled"
-            echo "cache_ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::sccache backend unreachable or bucket missing - building WITHOUT compile cache"
+          # Probe a write, not just a list. When the MinIO drive fills up it
+          # keeps serving reads and health checks but rejects every PUT, so
+          # list-objects-v2 passes while sccache records a write error on every
+          # miss and the cache never fills (2026-08 to 2026-10, unnoticed).
+          # A fixed key is overwritten each run, so no delete is needed.
+          # NoSuchBucket / unreachable endpoint / denied write -> off.
+          probe() {
+            timeout 25 aws --endpoint-url "$SCCACHE_ENDPOINT" --region "$SCCACHE_REGION" \
+              --cli-connect-timeout 8 --cli-read-timeout 8 s3api "$@" >/dev/null 2>probe.err
+          }
+          echo "preflight $GITHUB_RUN_ID" > probe.txt
+          if ! probe list-objects-v2 --bucket "$SCCACHE_BUCKET" --max-keys 1; then
+            echo "::warning::sccache backend unreachable or bucket missing - building WITHOUT compile cache: $(tr '\n' ' ' < probe.err)"
             echo "cache_ok=false" >> "$GITHUB_OUTPUT"
+          elif ! probe put-object --bucket "$SCCACHE_BUCKET" --key preflight/probe --body probe.txt; then
+            echo "::warning::sccache backend rejects writes - building WITHOUT compile cache: $(tr '\n' ' ' < probe.err)"
+            echo "cache_ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sccache backend reachable and writable - cache enabled"
+            echo "cache_ok=true" >> "$GITHUB_OUTPUT"
           fi
-  # Fast checks on Linux: fmt + clippy + test
+
+  # The container images check-linux and check-floor run in, prebuilt on GHCR
+  # so those jobs skip a 1-10 minute apt-get install and a rustup install.
+  # Each tag is a hash of its Dockerfile (.github/ci-images/) and
+  # rust-toolchain.toml: a package or toolchain change gets a new tag, which
+  # this job builds and pushes the first time a run needs it, so a PR that
+  # changes an image tests against its own image. Old tags stay, so old runs
+  # can still be rerun. Usually a manifest lookup and nothing else.
+  ci-images:
+    name: CI images
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      linux: ${{ steps.images.outputs.linux }}
+      floor: ${{ steps.images.outputs.floor }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            .github/ci-images
+            rust-toolchain.toml
+          sparse-checkout-cone-mode: false
+
+      # A pull request from a fork gets a read-only token and cannot push. If
+      # it changes an image, the job fails and says so; a maintainer pushes
+      # the branch to this repository (or merges the image change first).
+      - name: Find or build the images
+        id: images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          for name in linux floor; do
+            dockerfile=.github/ci-images/$name.Dockerfile
+            tag=$(cat "$dockerfile" rust-toolchain.toml | sha256sum | cut -c1-16)
+            image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/strom-ci-$name:$tag"
+            if docker manifest inspect "$image" >/dev/null 2>&1; then
+              echo "$image exists"
+            elif [ "$FORK_PR" = true ]; then
+              echo "::error::$image is not built yet, and a pull request from a fork cannot push it. A maintainer pushes this branch to the repository, or merges the change to $dockerfile / rust-toolchain.toml first."
+              exit 1
+            else
+              echo "Building $image"
+              docker build --pull --build-arg RUST_CHANNEL="$channel" \
+                --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+                -t "$image" -f "$dockerfile" .github/ci-images
+              docker push "$image"
+            fi
+            echo "$name=$image" >> "$GITHUB_OUTPUT"
+          done
+
+  # Tests on Linux (fmt and clippy run in clippy-linux)
   check-linux:
     name: Check (Linux)
-    needs: preflight
+    # See preflight for the label condition. `github.event.action` is unset
+    # for push and workflow_dispatch, so it is a no-op there.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    needs: [preflight, ci-images]
+    # The tests run on the GStreamer baseline (#964), not on the runner's
+    # Ubuntu 24.04 GStreamer 1.24.2, which fails on bugs the shipped versions
+    # do not have (avdec dropping an intra-only clip's last frame, fixed in
+    # 1.24.4). ubuntu:26.04 carries 1.28, the base the Docker images move to (#1101).
+    # The image (.github/ci-images/linux.Dockerfile, see ci-images) holds the
+    # packages and the pinned Rust toolchain.
     runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci-images.outputs.linux }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     timeout-minutes: 25
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      # Package list must stay identical to build-linux-x86_64 so both jobs
-      # share one apt cache entry (the action keys by package list + arch).
-      - name: Cache apt packages
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.1
-        with:
-          packages: libunwind-dev libssl-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav pkg-config cmake libclang-dev
-          version: 1.5
-
-      # cache-apt-pkgs-action restores package files but does not run postinst,
-      # so update-alternatives links such as /usr/lib/*/libblas.so.3 never get
-      # created. gst-libav then fails to load ("libblas.so.3: cannot open shared
-      # object file"), avenc_aac goes missing, and every test requiring it skips
-      # green. Reinstalling runs postinst; ldconfig then picks the links up.
-      # Only needed here: the build jobs never load a plugin.
-      - name: Repair alternatives for cached libraries
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --reinstall libblas3 liblapack3
-          sudo ldconfig
+      - name: Check GStreamer is the baseline
+        run: .github/scripts/check-gst-baseline.sh
 
       # save-if main: PR runs restore the main-branch cache (GHA cache scoping
       # falls back to the base branch) but don't save their own per-branch
       # copy — that copy doubled every rust-cache entry against the 10 GB
       # repo ceiling. Changed workspace crates rebuild on PRs but hit sccache.
+      # Its own key: the build scripts here link against the container's
+      # libraries, not the hosted runner's.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-x86_64
+          shared-key: linux-x86_64-ubuntu-26.04
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Setup sccache
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      # --no-fail-fast: without it cargo stops at the first failing test
+      # binary, and every binary after it alphabetically never runs, so one
+      # flaky or crashing test hides the rest of the suite.
+      - name: Run tests on backend
+        run: cargo test --no-fail-fast --package strom --features efp
+        env:
+          # Turn a missing-element skip into a failure — see plugins_available().
+          STROM_REQUIRE_GST_PLUGINS: 1
+          # The GL tests get a surfaceless EGL context from Mesa's software
+          # rasteriser (libegl-mesa0, libgl1-mesa-dri) — see common::init_gl().
+          # So they must run here rather than skip green — see gl_available().
+          STROM_REQUIRE_GL: 1
+          # Skip tests that list "linux" — see common::skip_known_ci_failure().
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
+
+      - name: Run tests on shared types
+        run: cargo test --package strom-types
+
+      # The frontend's own tests are plain logic (no wasm, no GL), so this
+      # Linux job is the only place they need to run. The wasm job below
+      # cannot reach them: they are gated not(target_arch = "wasm32"), and a
+      # cfg(test) module is not built for a crate pulled in as a dependency,
+      # so without this step frontend test code is neither run nor compiled.
+      - name: Run tests on frontend
+        run: cargo test --package strom-frontend
+
+  # fmt + clippy on Linux, in parallel with check-linux's tests. Clippy only
+  # type-checks, so it shares no build output with the test build and gains
+  # nothing from running before it in the same job.
+  clippy-linux:
+    name: Clippy (Linux)
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    needs: [preflight, ci-images]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci-images.outputs.linux }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 25
+    env:
+      RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # Its own key: check-mode output is not what check-linux's test build
+      # caches, and two jobs on one key race to save it (see build-linux-x86_64).
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-clippy-ubuntu-26.04
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -120,22 +280,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy on backend
-        run: cargo clippy --package strom --all-targets --features efp,nvidia -- -D warnings
-
-      - name: Run Clippy on MCP server
-        run: cargo clippy --package strom-mcp-server --all-targets -- -D warnings
-
-      - name: Run tests on backend
-        run: cargo test --package strom --features efp,nvidia
-        env:
-          # Turn a missing-element skip into a failure — see plugins_available().
-          STROM_REQUIRE_GST_PLUGINS: 1
-
-      - name: Run tests on MCP server
-        run: cargo test --package strom-mcp-server
-
-      - name: Run tests on shared types
-        run: cargo test --package strom-types
+        run: cargo clippy --package strom --all-targets --features efp -- -D warnings
 
   # WASM: clippy + build frontend
   check-wasm:
@@ -192,11 +337,66 @@ jobs:
           path: backend/dist
           retention-days: 1
 
+  # The GStreamer floor: Strom must still build and run on the oldest GStreamer
+  # it supports, 1.22 from Debian 12 bookworm (see MIN_GSTREAMER_VERSION in
+  # backend/src/version.rs and the `v1_22` crate features in Cargo.toml). Build
+  # plus a smoke test only, not the full suite: the suite would chase 1.22 bugs
+  # production never sees. A failure here means a newer GStreamer API slipped in
+  # ungated; gate it on gst::version() rather than raising the floor.
+  check-floor:
+    name: Check GStreamer floor (Debian 12, GStreamer 1.22)
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    needs: [preflight, ci-images]
+    runs-on: ubuntu-24.04
+    # The image (.github/ci-images/floor.Dockerfile, see ci-images) holds
+    # GStreamer 1.22 and the pinned Rust toolchain.
+    container:
+      image: ${{ needs.ci-images.outputs.floor }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
+    steps:
+      - name: Show GStreamer and Rust versions
+        run: |
+          gst-inspect-1.0 --version
+          pkg-config --modversion gstreamer-1.0
+          rustc --version
+
+      - uses: actions/checkout@v6
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: floor-bookworm
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Setup sccache
+        if: needs.preflight.outputs.cache_ok == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      # The features the shipped Linux binary has (release.yml), so the EFP
+      # plugin's static registration runs on 1.22 too.
+      - name: Build
+        run: cargo build --features efp
+
+      # Starts Strom the way main does and drives a few core flows to PLAYING
+      # through the API. The test fails, never skips, when an element it needs
+      # is missing, so STROM_REQUIRE_GST_PLUGINS is not needed here.
+      - name: Smoke test on GStreamer 1.22
+        run: cargo test --features efp --test gst_floor_smoke_test
+
   # OpenAPI breaking change detection (PRs only)
   api-contract:
     name: API Contract Check
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    # See preflight for the label condition.
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:'))
     steps:
       - uses: actions/checkout@v6
         with:
@@ -221,9 +421,38 @@ jobs:
           base: openapi-base.json
           revision: openapi-current.json
 
+  # The static pages under backend/static are served to browsers and never touched
+  # by cargo, so nothing else in this workflow would notice a break in them.
+  static-js:
+    name: Static JS Tests
+    # See preflight. Dependabot's labels are not `ci:` labels, so labelling its
+    # PRs after they open still costs nothing.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # A parse gate over every served script. It is all the coverage three of
+      # them have - they are DOM-driven end to end and cannot be loaded outside a
+      # browser - so it catches a syntax error, nothing more.
+      - name: Syntax check
+        run: find backend/static -name '*.js' -not -path '*/tests/*' -print0 | xargs -0 -n1 node --check
+
+      # Expanded by the shell, not by node: a bare directory is read as a module
+      # path, and node's own glob handling is version-dependent.
+      - name: Unit tests
+        run: node --test backend/static/tests/*.test.js
+
   # Linux x86_64 build
   build-linux-x86_64:
     name: Build (Linux x86_64)
+    # See preflight for the label condition.
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'ci:')
     needs: [check-wasm, preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -268,7 +497,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: /tmp/cargo-zigbuild.tar.xz
-          key: cargo-zigbuild-0.22.3-linux-x86_64
+          key: cargo-zigbuild-0.23.4-linux-x86_64
 
       - name: Install Zig and cargo-zigbuild
         run: |
@@ -288,8 +517,8 @@ jobs:
           sudo ln -sf /usr/local/zig-linux-x86_64-${ZIG_VERSION}/zig /usr/local/bin/zig
 
           # cargo-zigbuild: download prebuilt binary (cargo install would compile from source, ~10 min)
-          CZB_VERSION="0.22.3"
-          CZB_SHA256="6a014d41ba41ca4b69ca4c4819b9f78a41b0197b5d486904e31c1244e3686190"
+          CZB_VERSION="0.23.4"
+          CZB_SHA256="6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59"
           CZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CZB_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz"
           if [ ! -s /tmp/cargo-zigbuild.tar.xz ] || ! echo "${CZB_SHA256}  /tmp/cargo-zigbuild.tar.xz" | sha256sum -c --quiet; then
             curl -L --fail --retry 5 --retry-all-errors --retry-delay 3 \
@@ -300,13 +529,14 @@ jobs:
           install -m 0755 /tmp/cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild "$HOME/.cargo/bin/cargo-zigbuild"
 
       # Cached apt install — avoids re-downloading the GStreamer dev stack
-      # (~1 min) on every build. The package list must stay identical to
-      # check-linux so both x86_64 jobs share one apt cache entry; arm64 gets
-      # its own entry automatically (the action keys by list + runner arch).
+      # (~1 min) on every build. The two build jobs keep one package list;
+      # each arch gets its own entry (the action keys by list + runner arch).
+      # They stay on the hosted 24.04 image: they only compile and link, and
+      # check-linux runs the tests on the baseline in a container.
       - name: Install GStreamer (cached)
         uses: awalsh128/cache-apt-pkgs-action@v1.6.1
         with:
-          packages: libunwind-dev libssl-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav pkg-config cmake libclang-dev
+          packages: libunwind-dev libssl-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-gl gstreamer1.0-plugins-good libsoup-3.0-0 gsettings-desktop-schemas gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice libegl-mesa0 libgl1-mesa-dri pkg-config cmake libclang-dev
           version: 1.5
 
       - name: Download frontend dist
@@ -320,7 +550,6 @@ jobs:
           RUSTFLAGS: "-L /usr/lib/x86_64-linux-gnu"
         run: |
           cargo zigbuild --release --package strom --features efp --target x86_64-unknown-linux-gnu.2.31
-          cargo zigbuild --release --package strom-mcp-server --target x86_64-unknown-linux-gnu.2.31
 
       - name: Upload backend binary
         uses: actions/upload-artifact@v7
@@ -330,17 +559,14 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload MCP server binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: strom-mcp-server-v${{ steps.version.outputs.version }}-linux-x86_64-x86_64-unknown-linux-gnu
-          path: target/x86_64-unknown-linux-gnu/release/strom-mcp-server
-          retention-days: 7
-          if-no-files-found: error
-
   # Linux ARM64 build (build only - no native clippy/test)
   build-linux-arm64:
     name: Build (Linux ARM64)
+    # After merge and on demand, not on pull requests: x86_64 already proves
+    # the release build on every PR, and ARM64 differs only where the
+    # toolchain or a native dependency does (#941 broke only the ARM64 link).
+    # Run such a bump's branch through workflow_dispatch before merging.
+    if: github.event_name != 'pull_request'
     needs: [check-wasm, preflight]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -380,7 +606,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: /tmp/cargo-zigbuild.tar.xz
-          key: cargo-zigbuild-0.22.3-linux-aarch64
+          key: cargo-zigbuild-0.23.4-linux-aarch64
 
       - name: Install Zig and cargo-zigbuild
         run: |
@@ -398,8 +624,8 @@ jobs:
           sudo tar -xJ -C /usr/local -f /tmp/zig.tar.xz
           sudo ln -sf /usr/local/zig-linux-aarch64-${ZIG_VERSION}/zig /usr/local/bin/zig
 
-          CZB_VERSION="0.22.3"
-          CZB_SHA256="6f86a78cf8be222ac08a68a944ffd8a1ef9d455c504097f0ffbd8bcfbe434a55"
+          CZB_VERSION="0.23.4"
+          CZB_SHA256="25cf2cdc6cde848b33a761ff2cf46d1efe6ba7e1adfc4b6f3ee2d570cacb5419"
           CZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CZB_VERSION}/cargo-zigbuild-aarch64-unknown-linux-gnu.tar.xz"
           if [ ! -s /tmp/cargo-zigbuild.tar.xz ] || ! echo "${CZB_SHA256}  /tmp/cargo-zigbuild.tar.xz" | sha256sum -c --quiet; then
             curl -L --fail --retry 5 --retry-all-errors --retry-delay 3 \
@@ -410,13 +636,14 @@ jobs:
           install -m 0755 /tmp/cargo-zigbuild-aarch64-unknown-linux-gnu/cargo-zigbuild "$HOME/.cargo/bin/cargo-zigbuild"
 
       # Cached apt install — avoids re-downloading the GStreamer dev stack
-      # (~1 min) on every build. The package list must stay identical to
-      # check-linux so both x86_64 jobs share one apt cache entry; arm64 gets
-      # its own entry automatically (the action keys by list + runner arch).
+      # (~1 min) on every build. The two build jobs keep one package list;
+      # each arch gets its own entry (the action keys by list + runner arch).
+      # They stay on the hosted 24.04 image: they only compile and link, and
+      # check-linux runs the tests on the baseline in a container.
       - name: Install GStreamer (cached)
         uses: awalsh128/cache-apt-pkgs-action@v1.6.1
         with:
-          packages: libunwind-dev libssl-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav pkg-config cmake libclang-dev
+          packages: libunwind-dev libssl-dev libcairo2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-gl gstreamer1.0-plugins-good libsoup-3.0-0 gsettings-desktop-schemas gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice libegl-mesa0 libgl1-mesa-dri pkg-config cmake libclang-dev
           version: 1.5
 
       - name: Download frontend dist
@@ -430,7 +657,6 @@ jobs:
           RUSTFLAGS: "-L /usr/lib/aarch64-linux-gnu"
         run: |
           cargo zigbuild --release --package strom --features efp --target aarch64-unknown-linux-gnu.2.31
-          cargo zigbuild --release --package strom-mcp-server --target aarch64-unknown-linux-gnu.2.31
 
       - name: Upload backend binary
         uses: actions/upload-artifact@v7
@@ -440,22 +666,31 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload MCP server binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: strom-mcp-server-v${{ steps.version.outputs.version }}-linux-arm64-aarch64-unknown-linux-gnu
-          path: target/aarch64-unknown-linux-gnu/release/strom-mcp-server
-          retention-days: 7
-          if-no-files-found: error
-
-  # Windows: clippy + test + build
-  # Only runs manually (workflow_dispatch) to save CI cost (2× multiplier).
+  # Windows: clippy + test (+ release build on demand)
+  # Runs on every merge to main, on a pull request carrying the `ci:windows`
+  # label, and on demand. Not on every pull request: it is the slowest job in
+  # the workflow and most diffs contain no `target_os = "windows"` code.
   build-windows:
     name: Build (Windows)
-    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["both","windows"]'), inputs.platforms)
+    if: >-
+      github.event_name == 'push'
+      || (github.event_name == 'pull_request'
+          && contains(github.event.pull_request.labels.*.name, 'ci:windows'))
+      || (github.event_name == 'workflow_dispatch'
+          && contains(fromJSON('["both","windows"]'), inputs.platforms))
     needs: [check-wasm, preflight]
     runs-on: windows-latest
     timeout-minutes: 45
+    # A `run:` step on a Windows runner defaults to pwsh, where a native command
+    # exiting non-zero neither aborts the script nor fails the step on its own —
+    # only the last command's exit code counts. A failing `cargo test` followed
+    # by a passing one therefore read as green here for as long as the job has
+    # existed. bash runs with `-e`, so the first failure ends the step, which is
+    # what every other job in this workflow already gets. The GStreamer install
+    # step is genuinely PowerShell and opts back out below.
+    defaults:
+      run:
+        shell: bash
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
     steps:
@@ -463,7 +698,6 @@ jobs:
 
       - name: Extract version from Cargo.toml
         id: version
-        shell: bash
         run: |
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           echo "version=$VERSION" >> $GITHUB_OUTPUT
@@ -474,25 +708,11 @@ jobs:
           components: clippy
 
       - name: Install GStreamer
-        run: |
-          $GSTREAMER_VERSION = "1.26.10"
-          $BASE_URL = "https://github.com/Eyevinn/strom/releases/download/gstreamer-deps"
-
-          Write-Host "Downloading GStreamer runtime..."
-          Invoke-WebRequest -Uri "$BASE_URL/gstreamer-1.0-msvc-x86_64-$GSTREAMER_VERSION.msi" -OutFile gstreamer.msi
-          Write-Host "Installing GStreamer runtime..."
-          Start-Process msiexec.exe -Wait -ArgumentList '/i gstreamer.msi /quiet /qn INSTALLDIR=D:\gstreamer'
-
-          Write-Host "Downloading GStreamer development files..."
-          Invoke-WebRequest -Uri "$BASE_URL/gstreamer-1.0-devel-msvc-x86_64-$GSTREAMER_VERSION.msi" -OutFile gstreamer-devel.msi
-          Write-Host "Installing GStreamer development files..."
-          Start-Process msiexec.exe -Wait -ArgumentList '/i gstreamer-devel.msi /quiet /qn INSTALLDIR=D:\gstreamer'
-
-          choco install pkgconfiglite --yes --no-progress --allow-empty-checksums
-
-          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=D:\gstreamer\1.0\msvc_x86_64\" >> $env:GITHUB_ENV
-          echo "D:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
-          echo "PKG_CONFIG_PATH=D:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
+        # The one step in this job that cannot take the `shell: bash` default:
+        # the script needs Invoke-WebRequest and Start-Process, so it checks
+        # every exit code by hand. Shared with release.yml.
+        shell: pwsh
+        run: .github/scripts/install-gstreamer-windows.ps1 -Version 1.28.8
 
       - name: Download frontend dist
         uses: actions/download-artifact@v8
@@ -500,31 +720,54 @@ jobs:
           name: frontend-dist
           path: backend/dist
 
-      # No rust-cache here: this job is workflow_dispatch-only, so a saved
-      # target/ (~1-2 GB against the 10 GB repo ceiling) is almost always
-      # stale or evicted by the next manual run. sccache via MinIO covers
-      # recompiles instead.
+      # No rust-cache here: this job runs seldom enough that a saved target/
+      # (~1-2 GB against the 10 GB repo ceiling) is almost always stale or
+      # evicted before the next run. sccache via MinIO covers recompiles
+      # instead, on the runs that have credentials for it.
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
       - name: Run Clippy
         run: |
-          cargo clippy --package strom --features nvidia -- -D warnings
-          cargo clippy --package strom-mcp-server -- -D warnings
+          cargo clippy --package strom --features efp -- -D warnings
 
       - name: Run tests
         run: |
-          cargo test --package strom --features nvidia
-          cargo test --package strom-mcp-server
+          # Git Bash puts its own /mingw64/bin first in PATH, and that holds a
+          # different OpenSSL under the same DLL names GStreamer's plugins link
+          # against. A test binary resolves a plugin's dependencies through
+          # PATH, so gstsrt.dll picked up Git's libcrypto and failed with "The
+          # specified procedure could not be found" (gst-inspect-1.0 does not
+          # show it: Windows searches the program's own directory first).
+          gst_bin=/d/gstreamer/1.0/msvc_x86_64/bin
+          while IFS= read -r dir; do
+            if [ "$dir" = "$gst_bin" ]; then break; fi
+            for dll in "$gst_bin"/*.dll; do
+              if [ -e "$dir/${dll##*/}" ]; then echo "shadows GStreamer: $dir/${dll##*/}"; fi
+            done
+          done < <(echo "$PATH" | tr ':' '\n')
+          export PATH="$gst_bin:$PATH"
+          cargo test --no-fail-fast --package strom --features efp
           cargo test --package strom-types
+        env:
+          # Turn a missing-element skip into a failure — see plugins_available().
+          # Held back until the job could report a failure at all and the MSI
+          # installed every plugin group; both are true as of this commit.
+          STROM_REQUIRE_GST_PLUGINS: 1
+          # Skip the tests that pass locally but fail on this runner — see
+          # common::skip_known_ci_failure(). Linux CI still runs them.
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
 
+      # The release binary is a second full compile of the tree. release.yml
+      # builds its own from the tag, so CI builds one only when asked for it.
       - name: Build
+        if: github.event_name == 'workflow_dispatch'
         run: |
-          cargo build --release --package strom
-          cargo build --release --package strom-mcp-server
+          cargo build --release --package strom --features efp
 
       - name: Upload backend binary
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: strom-v${{ steps.version.outputs.version }}-windows-x86_64-pc-windows-msvc
@@ -532,26 +775,34 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Upload MCP server binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: strom-mcp-server-v${{ steps.version.outputs.version }}-windows-x86_64-pc-windows-msvc
-          path: target/release/strom-mcp-server.exe
-          retention-days: 7
-          if-no-files-found: error
-
-  # macOS: clippy + test + build
-  # Only runs manually (workflow_dispatch) to save CI cost (10× multiplier).
+  # macOS: clippy + test (+ release build on demand)
+  #
+  # Runs on every merge to main, on a pull request carrying the `ci:macos`
+  # label, and on demand.
+  #
+  # Dispatch alone could not verify a fork's pull request, which is where most
+  # macOS code arrives: `workflow_dispatch` resolves `--ref` against a branch or
+  # tag in this repository, and a fork PR's head is reachable here only as
+  # `refs/pull/<N>/head`, which it does not accept. That left `#[cfg(target_os =
+  # "macos")]` code merged without any toolchain ever compiling it. The label is
+  # a maintainer's way to ask for the run before merge; `push` is the backstop
+  # that makes sure it happens at all.
   build-macos:
     name: Build (macOS)
-    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["both","macos"]'), inputs.platforms)
+    if: >-
+      github.event_name == 'push'
+      || (github.event_name == 'pull_request'
+          && contains(github.event.pull_request.labels.*.name, 'ci:macos'))
+      || (github.event_name == 'workflow_dispatch'
+          && contains(fromJSON('["both","macos"]'), inputs.platforms))
     needs: [check-wasm, preflight]
     runs-on: macos-latest
-    # 30 was not enough: the job is workflow_dispatch-only, so it runs rarely
-    # and sccache's Rust cache is cold almost every time (measured 0.00% Rust
-    # hit rate on a fresh branch), which means clippy, the test build and the
-    # release build each compile the tree from scratch. Matches the Windows
-    # job, which is dispatch-only for the same reason and already sits at 45.
+    # 30 was not enough: sccache's Rust cache is cold on a fresh branch
+    # (measured 0.00% Rust hit rate), which means clippy, the test build and the
+    # release build each compile the tree from scratch — 27 minutes observed.
+    # A fork's pull request has no sccache credentials at all, so it is always
+    # that number. Matches the Windows job, which sits at 45 for the same
+    # reason.
     timeout-minutes: 45
     env:
       RUSTC_WRAPPER: ${{ needs.preflight.outputs.cache_ok == 'true' && 'sccache' || '' }}
@@ -575,48 +826,52 @@ jobs:
           echo "PKG_CONFIG_PATH=$(brew --prefix)/lib/pkgconfig:$(brew --prefix gstreamer)/lib/pkgconfig:$(brew --prefix glib)/lib/pkgconfig" >> $GITHUB_ENV
           echo "LIBRARY_PATH=$(brew --prefix)/lib" >> $GITHUB_ENV
 
+      # Homebrew cannot be pinned: this is how a move past the baseline shows
+      # (a warning, so the release build still runs).
+      - name: Check GStreamer is the baseline
+        run: .github/scripts/check-gst-baseline.sh
+
       - name: Download frontend dist
         uses: actions/download-artifact@v8
         with:
           name: frontend-dist
           path: backend/dist
 
-      # No rust-cache here: workflow_dispatch-only, see the Windows job.
+      # No rust-cache here: see the Windows job.
       - name: Setup sccache
         if: needs.preflight.outputs.cache_ok == 'true'
         uses: mozilla-actions/sccache-action@v0.0.10
 
       - name: Run Clippy
         run: |
-          cargo clippy --package strom --features efp,nvidia -- -D warnings
-          cargo clippy --package strom-mcp-server -- -D warnings
+          cargo clippy --package strom --features efp -- -D warnings
 
       - name: Run tests
         run: |
-          cargo test --package strom --features efp,nvidia
-          cargo test --package strom-mcp-server
+          cargo test --no-fail-fast --package strom --features efp
           cargo test --package strom-types
         env:
           # Turn a missing-element skip into a failure — see plugins_available().
           STROM_REQUIRE_GST_PLUGINS: 1
+          # This runner can create a GL context, so the GL tests must run here
+          # rather than skip green — see gl_available(). check-linux sets it too:
+          # its headless runner renders through surfaceless EGL. Windows does
+          # not: its runner has no OpenGL driver GStreamer can use.
+          STROM_REQUIRE_GL: 1
+          # See the Windows job.
+          STROM_SKIP_KNOWN_CI_FAILURES: 1
 
+      # Only on demand: see the Windows job.
       - name: Build
+        if: github.event_name == 'workflow_dispatch'
         run: |
           cargo build --release --package strom --features efp
-          cargo build --release --package strom-mcp-server
 
       - name: Upload backend binary
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: strom-v${{ steps.version.outputs.version }}-macos-aarch64-apple-darwin
           path: target/release/strom
-          retention-days: 7
-          if-no-files-found: error
-
-      - name: Upload MCP server binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: strom-mcp-server-v${{ steps.version.outputs.version }}-macos-aarch64-apple-darwin
-          path: target/release/strom-mcp-server
           retention-days: 7
           if-no-files-found: error

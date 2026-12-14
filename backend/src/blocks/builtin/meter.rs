@@ -105,8 +105,8 @@ fn connect_level_message_handler(
         flow_id, expected_element_id
     );
 
-    // First ensure signal watch is enabled (this is ref-counted, safe to call multiple times)
-    bus.add_signal_watch();
+    // No add_signal_watch() here: setup_bus_watch takes the single watch this
+    // bus needs, and matches it with exactly one remove on teardown.
 
     // Connect to message signal - this allows multiple handlers unlike add_watch
     bus.connect_message(None, move |_bus, msg| {
@@ -191,11 +191,11 @@ fn meter_definition() -> BlockDefinition {
                 .to_string(),
             property_type: PropertyType::Enum {
                 values: vec![
-                    EnumValue { value: "10".to_string(), label: Some("10 ms".to_string()) },
-                    EnumValue { value: "20".to_string(), label: Some("20 ms".to_string()) },
-                    EnumValue { value: "50".to_string(), label: Some("50 ms".to_string()) },
-                    EnumValue { value: "100".to_string(), label: Some("100 ms".to_string()) },
-                    EnumValue { value: "200".to_string(), label: Some("200 ms".to_string()) },
+                    EnumValue { value: "10".to_string(), label: Some("10 ms".to_string()), visible_when: None },
+                    EnumValue { value: "20".to_string(), label: Some("20 ms".to_string()), visible_when: None },
+                    EnumValue { value: "50".to_string(), label: Some("50 ms".to_string()), visible_when: None },
+                    EnumValue { value: "100".to_string(), label: Some("100 ms".to_string()), visible_when: None },
+                    EnumValue { value: "200".to_string(), label: Some("200 ms".to_string()), visible_when: None },
                 ],
             },
             default_value: Some(PropertyValue::String("100".to_string())),
@@ -206,6 +206,7 @@ fn meter_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         }],
         external_pads: ExternalPads {
             inputs: vec![ExternalPad {

@@ -6,8 +6,9 @@ use crate::gst::SessionThreadConfig;
 use crate::whip_registry::WhipRegistry;
 use crate::whip_session_manager::WhipEndpointConfig;
 use gstreamer as gst;
+use gstreamer::prelude::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use strom_types::{
     block::{ExternalPads, StreamMode},
@@ -15,6 +16,43 @@ use strom_types::{
     FlowId, PropertyValue,
 };
 use thiserror::Error;
+use tracing::{debug, info, warn};
+
+/// Apply an ICE transport policy to an element that owns its own webrtcbin.
+///
+/// `whipsink`, `whepsrc` and the webrtcsink-based `whipclientsink` /
+/// `whepserversink` expose `ice-transport-policy` themselves and hand the value
+/// to every webrtcbin they create, as they create it. That is more robust than
+/// setting it on the child from a `deep-element-added` handler, which depends
+/// on the child's name and on running before that session's pipeline leaves
+/// READY — the last state in which webrtcbin accepts the property.
+///
+/// `whipserversrc` and `whepclientsrc` have no such property, so those blocks
+/// still configure the child directly.
+pub fn set_ice_transport_policy(element: &gst::Element, policy: &str, label: &str) {
+    if !element.has_property("ice-transport-policy") {
+        debug!(
+            "{}: {} has no ice-transport-policy property, leaving it to the webrtcbin handler",
+            label,
+            element.name()
+        );
+        return;
+    }
+
+    element.set_property_from_str("ice-transport-policy", policy);
+    info!(
+        "{}: Set ice-transport-policy={} on {}",
+        label,
+        policy,
+        element.name()
+    );
+}
+
+/// Block property name for the per-block ICE transport policy override.
+///
+/// Exposed by the WHIP/WHEP blocks; an empty value inherits the server-wide
+/// `server.ice_transport_policy` setting.
+pub const ICE_TRANSPORT_POLICY_PROPERTY: &str = "ice_transport_policy";
 
 /// Storage for dynamically created webrtcbin elements (e.g., from webrtcsink/whepserversink).
 /// Maps block_id to a list of (consumer_id, webrtcbin) pairs.
@@ -53,15 +91,15 @@ pub type BusMessageConnectFn = Box<
     dyn FnOnce(&gst::Bus, FlowId, EventBroadcaster) -> gst::glib::SignalHandlerId + Send + Sync,
 >;
 
-/// Legacy type alias for backward compatibility
-#[deprecated(note = "Use BusMessageConnectFn instead")]
-pub type BusWatchSetupFn = BusMessageConnectFn;
-
 /// Function type for setting up block-specific GLib element signal handlers.
 ///
 /// Called at pipeline start with the flow ID and event broadcaster.
 /// The GStreamer element(s) to connect signals on are captured in the closure during build time.
 pub type ElementSetupFn = Box<dyn FnOnce(FlowId, EventBroadcaster) + Send + Sync>;
+
+/// Work a block does when its flow is stopped, before the pipeline leaves
+/// PLAYING. See [`BlockBuildContext::register_stop_drain`].
+pub type StopDrainFn = Box<dyn FnOnce() + Send + Sync>;
 
 /// WHIP endpoint registration info (for WHIP Input blocks).
 #[derive(Debug, Clone)]
@@ -91,6 +129,34 @@ pub struct WhepEndpointInfo {
     pub num_video_tracks: usize,
 }
 
+/// The elements the flow's links point into, by element ID.
+///
+/// Block expansion fills it once it has resolved the flow's links, which is
+/// after every block has been built and before any setup hook runs. A builder
+/// takes a handle from [`BlockBuildContext::flow_link_targets`] and reads it
+/// from its setup hook. It answers "does the flow link into this input?" even
+/// for a link construction could not make yet, which waits for a sometimes pad
+/// in `pending_links` and is not linked in GStreamer when the hooks run.
+#[derive(Debug, Clone, Default)]
+pub struct FlowLinkTargets(Arc<Mutex<HashSet<String>>>);
+
+impl FlowLinkTargets {
+    /// Whether a flow link points into the element with this ID.
+    pub fn contains(&self, element_id: &str) -> bool {
+        self.0
+            .lock()
+            .map(|set| set.contains(element_id))
+            .unwrap_or(false)
+    }
+
+    /// Record that a flow link points into the element with this ID.
+    pub fn insert(&self, element_id: impl Into<String>) {
+        if let Ok(mut set) = self.0.lock() {
+            set.insert(element_id.into());
+        }
+    }
+}
+
 /// Context provided to block builders during build.
 ///
 /// Contains methods for blocks to register services, endpoints, or other
@@ -115,6 +181,8 @@ pub struct BlockBuildContext {
     whip_registry: Option<WhipRegistry>,
     /// Element signal setup functions queued for connection at pipeline start
     element_setups: RefCell<Vec<ElementSetupFn>>,
+    /// Drains queued to run when the pipeline is stopped
+    stop_drains: RefCell<Vec<StopDrainFn>>,
     /// Thread priority config for dynamically created session pipelines (WHEP/WebRTC)
     session_thread_config: SessionThreadConfig,
     /// Live `gst::Device` map shared with the long-running `DeviceDiscovery`.
@@ -122,6 +190,10 @@ pub struct BlockBuildContext {
     /// starting transient `DeviceMonitor` instances (which crash on
     /// macOS — see Local Input block).
     local_devices: GstDeviceMap,
+    /// Elements the flow links into, filled by block expansion after the build.
+    flow_link_targets: FlowLinkTargets,
+    /// The configured SRT relays that `srt+relay://` URIs resolve to.
+    srt_relays: Vec<strom_types::relay::RelayTarget>,
 }
 
 impl BlockBuildContext {
@@ -136,8 +208,11 @@ impl BlockBuildContext {
             dynamic_webrtcbins: Arc::new(Mutex::new(HashMap::new())),
             whip_registry: None,
             element_setups: RefCell::new(Vec::new()),
+            stop_drains: RefCell::new(Vec::new()),
             session_thread_config: SessionThreadConfig::new(),
             local_devices: Arc::new(Mutex::new(HashMap::new())),
+            flow_link_targets: FlowLinkTargets::default(),
+            srt_relays: Vec::new(),
         }
     }
 
@@ -159,9 +234,64 @@ impl BlockBuildContext {
             dynamic_webrtcbins,
             whip_registry,
             element_setups: RefCell::new(Vec::new()),
+            stop_drains: RefCell::new(Vec::new()),
             session_thread_config,
             local_devices,
+            flow_link_targets: FlowLinkTargets::default(),
+            srt_relays: Vec::new(),
         }
+    }
+
+    /// Set the SRT relays that `srt+relay://` URIs resolve to.
+    pub fn with_srt_relays(mut self, srt_relays: Vec<strom_types::relay::RelayTarget>) -> Self {
+        self.srt_relays = srt_relays;
+        self
+    }
+
+    /// Check and resolve an SRT block's `srt_uri` into the URI for its
+    /// `srtsrc` or `srtsink`.
+    ///
+    /// The URI is trimmed and checked with
+    /// [`strom_types::srt_uri::validate_srt_uri`] first: what GStreamer would
+    /// read differently from how it is written (a key in the wrong case, a
+    /// malformed escape, a raw `#`, a passphrase libsrt refuses, ...) fails
+    /// the build here with a clear message, instead of libsrt silently running
+    /// with other settings or failing later. Warnings (`latency` in the URI,
+    /// which the block's own property overrides) are logged.
+    ///
+    /// Plain URIs then pass through; `srt+relay://<id>[@<relay>]` becomes a
+    /// caller URI to the named relay (`default` without `@<relay>`), with the
+    /// block's own role on the relay looked up from its definition id in
+    /// [`strom_types::srt_relay::SRT_RELAY_BLOCKS`]. An unknown relay name
+    /// fails the build with the configured names.
+    pub fn resolve_srt_uri(
+        &self,
+        instance_id: &str,
+        uri: &str,
+        block_definition_id: &str,
+    ) -> Result<String, BlockBuildError> {
+        use strom_types::srt_relay::{resolve_srt_uri, srt_relay_role};
+        use strom_types::srt_uri::validate_srt_uri;
+        let role = srt_relay_role(block_definition_id).ok_or_else(|| {
+            BlockBuildError::InvalidConfiguration(format!(
+                "{block_definition_id} is not an SRT relay block"
+            ))
+        })?;
+        // GStreamer accepts the URI only if it starts with `srt://` exactly.
+        let uri = uri.trim();
+        let warnings = validate_srt_uri(uri)
+            .map_err(|e| BlockBuildError::InvalidProperty(format!("srt_uri: {e}")))?;
+        for warning in warnings {
+            warn!("{instance_id}: srt_uri: {warning}");
+        }
+        resolve_srt_uri(uri, role, &self.srt_relays)
+            .map_err(|e| BlockBuildError::InvalidProperty(format!("srt_uri: {e}")))
+    }
+
+    /// The elements the flow links into. Empty while blocks build; block
+    /// expansion fills it before any setup hook runs. See [`FlowLinkTargets`].
+    pub fn flow_link_targets(&self) -> FlowLinkTargets {
+        self.flow_link_targets.clone()
     }
 
     /// Look up a live local `gst::Device` (Video/Source or Audio/Source) by
@@ -187,20 +317,6 @@ impl BlockBuildContext {
         self.session_thread_config.clone()
     }
 
-    /// Register a dynamically created webrtcbin (called from consumer-added callbacks).
-    pub fn register_dynamic_webrtcbin(
-        &self,
-        block_id: &str,
-        consumer_id: &str,
-        webrtcbin: gst::Element,
-    ) {
-        let mut store = self.dynamic_webrtcbins.lock().unwrap();
-        store
-            .entry(block_id.to_string())
-            .or_default()
-            .push((consumer_id.to_string(), webrtcbin));
-    }
-
     /// Get the configured ICE servers.
     pub fn ice_servers(&self) -> &[String] {
         &self.ice_servers
@@ -209,6 +325,56 @@ impl BlockBuildContext {
     /// Get the configured ICE transport policy ("all" or "relay").
     pub fn ice_transport_policy(&self) -> &str {
         &self.ice_transport_policy
+    }
+
+    /// Resolve the ICE transport policy for a single block.
+    ///
+    /// A block's own `ice_transport_policy` property wins over the server-wide
+    /// setting. An empty value is the default and inherits the server setting,
+    /// so a flow that never touches the property behaves exactly as before.
+    /// "relay" forces that one block's candidates through the configured TURN
+    /// server, without pushing every other WebRTC block onto TURN too.
+    ///
+    /// Anything that is neither "all" nor "relay" falls back to the server
+    /// setting: the value reaches webrtcbin through `set_property_from_str`,
+    /// which panics on a nick the enum does not know, and properties arrive
+    /// over the API where any string is possible.
+    pub fn resolve_ice_transport_policy(
+        &self,
+        properties: &HashMap<String, PropertyValue>,
+    ) -> String {
+        let requested = properties
+            .get(ICE_TRANSPORT_POLICY_PROPERTY)
+            .and_then(|v| match v {
+                PropertyValue::String(s) => Some(s.trim()),
+                _ => None,
+            })
+            .unwrap_or("");
+
+        let resolved = match requested {
+            "" => self.ice_transport_policy.clone(),
+            "all" | "relay" => requested.to_string(),
+            other => {
+                warn!(
+                    "Unknown ice_transport_policy '{}' on block, falling back to server setting '{}'",
+                    other, self.ice_transport_policy
+                );
+                self.ice_transport_policy.clone()
+            }
+        };
+
+        // Relay-only gathers nothing but TURN candidates, so a block without a
+        // TURN server offers no candidates at all and never connects. Nothing
+        // downstream reports this: the block builds, the flow starts, and the
+        // connection simply never establishes.
+        if resolved == "relay" && self.turn_server().is_none() {
+            warn!(
+                "ICE transport policy is 'relay' but no TURN server is configured in ice_servers — \
+                 this block gathers no candidates and will not connect"
+            );
+        }
+
+        resolved
     }
 
     /// Get the first STUN server URL (for GStreamer elements).
@@ -341,6 +507,46 @@ impl BlockBuildContext {
     pub fn take_element_setups(&self) -> Vec<ElementSetupFn> {
         self.element_setups.borrow_mut().drain(..).collect()
     }
+
+    /// Register work to run when the flow is stopped, while the pipeline is
+    /// still PLAYING and data still flows.
+    ///
+    /// Stopping a flow sets the pipeline to NULL without EOS, so a muxer drops
+    /// what it has taken in but not yet written. A block that writes files
+    /// uses this to send EOS through its muxer and wait until the file is
+    /// complete.
+    ///
+    /// - Drains run before the flow's WHIP sessions and Media Players are torn
+    ///   down, with the bus watch still connected: bus handlers and error
+    ///   reporting see what a drain causes, and an EOS reaching the pipeline
+    ///   is not reported as the flow ending.
+    /// - They run only if the pipeline is PLAYING and has not posted EOS. A
+    ///   flow that never started or already ended runs none. An error the flow
+    ///   keeps running after does not count as its end; after one that stopped
+    ///   data without an EOS, a drain waits out its own bound.
+    /// - Stopping a flow completes even if the HTTP request that asked for it
+    ///   is dropped: the drains, and the teardown after them, are not
+    ///   cancelled with it.
+    /// - Drains of one flow run in parallel, each on its own plain OS thread,
+    ///   outside the tokio runtime: `Handle::current()` and `block_on` panic
+    ///   there. Capture a `tokio::runtime::Handle` at build time if the drain
+    ///   needs async work.
+    /// - A drain must bound its own wait (a few seconds). Stopping waits for
+    ///   all of them together at most 10 s, then leaves the rest behind.
+    /// - Graceful shutdown of the process (SIGINT/SIGTERM) runs the drains of
+    ///   every running flow in parallel, at most 10 s in all, before it exits.
+    ///   The flow is not stopped: one with auto-restart starts again with the
+    ///   next process. Once shutdown begins no flow starts, and a flow stopped
+    ///   meanwhile waits for the shutdown drains before its pipeline goes to
+    ///   NULL. A pipeline dropped any other way runs none.
+    pub fn register_stop_drain(&self, drain: StopDrainFn) {
+        self.stop_drains.borrow_mut().push(drain);
+    }
+
+    /// Take all queued stop drains.
+    pub fn take_stop_drains(&self) -> Vec<StopDrainFn> {
+        self.stop_drains.borrow_mut().drain(..).collect()
+    }
 }
 
 /// Result of building a block - contains GStreamer elements with namespaced IDs and link specifications.
@@ -398,5 +604,83 @@ pub trait BlockBuilder: Send + Sync {
         _properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx_with_server_policy(policy: &str) -> BlockBuildContext {
+        BlockBuildContext::new(vec![], policy.to_string())
+    }
+
+    fn props(policy: Option<&str>) -> HashMap<String, PropertyValue> {
+        let mut map = HashMap::new();
+        if let Some(p) = policy {
+            map.insert(
+                ICE_TRANSPORT_POLICY_PROPERTY.to_string(),
+                PropertyValue::String(p.to_string()),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn unset_policy_inherits_the_server_setting() {
+        let ctx = ctx_with_server_policy("all");
+        assert_eq!(ctx.resolve_ice_transport_policy(&props(None)), "all");
+    }
+
+    #[test]
+    fn empty_policy_inherits_the_server_setting() {
+        let ctx = ctx_with_server_policy("relay");
+        assert_eq!(ctx.resolve_ice_transport_policy(&props(Some(""))), "relay");
+    }
+
+    #[test]
+    fn block_policy_overrides_the_server_setting() {
+        let ctx = ctx_with_server_policy("all");
+        assert_eq!(
+            ctx.resolve_ice_transport_policy(&props(Some("relay"))),
+            "relay"
+        );
+    }
+
+    #[test]
+    fn block_policy_can_widen_a_relay_only_server() {
+        let ctx = ctx_with_server_policy("relay");
+        assert_eq!(ctx.resolve_ice_transport_policy(&props(Some("all"))), "all");
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_ignored() {
+        let ctx = ctx_with_server_policy("all");
+        assert_eq!(
+            ctx.resolve_ice_transport_policy(&props(Some(" relay "))),
+            "relay"
+        );
+    }
+
+    /// The value reaches webrtcbin via `set_property_from_str`, which panics on
+    /// an unknown nick — an API caller must not be able to trigger that.
+    #[test]
+    fn unknown_policy_falls_back_to_the_server_setting() {
+        let ctx = ctx_with_server_policy("all");
+        assert_eq!(
+            ctx.resolve_ice_transport_policy(&props(Some("turn-only"))),
+            "all"
+        );
+    }
+
+    #[test]
+    fn non_string_policy_falls_back_to_the_server_setting() {
+        let ctx = ctx_with_server_policy("all");
+        let mut map = HashMap::new();
+        map.insert(
+            ICE_TRANSPORT_POLICY_PROPERTY.to_string(),
+            PropertyValue::Bool(true),
+        );
+        assert_eq!(ctx.resolve_ice_transport_policy(&map), "all");
     }
 }

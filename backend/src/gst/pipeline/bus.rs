@@ -1,6 +1,11 @@
+use super::warning_gate::{mask_digits, WarningGate, WARNING_REPEAT_INTERVAL};
 use super::PipelineManager;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::Instant;
 use strom_types::{PipelineState, StromEvent};
 use tracing::{debug, error, info, trace, warn};
 
@@ -37,8 +42,9 @@ impl PipelineManager {
         // Take the connect functions (they're FnOnce, so we consume them)
         let connect_fns = std::mem::take(&mut self.block_message_connect_fns);
         for connect_fn in connect_fns {
-            // Each block's connect_fn calls bus.add_signal_watch() and bus.connect_message()
-            // add_signal_watch is ref-counted so multiple calls are safe
+            // Each block's connect_fn calls bus.connect_message(). It does not
+            // take a signal watch of its own — the single one below covers
+            // every handler on this bus.
             let handler_id = connect_fn(&bus, flow_id, events_for_blocks.clone());
             debug!("Successfully connected block message handler");
             self.block_message_handlers.push(handler_id);
@@ -51,15 +57,35 @@ impl PipelineManager {
             debug!("Successfully called element signal setup");
         }
 
-        // Enable signal watch on the bus (ref-counted, safe to call multiple times)
-        // This allows using connect_message for multiple handlers
+        // Enable signal watch on the bus. This is what makes connect_message
+        // fire at all, for every handler connected above and below.
         bus.add_signal_watch();
+        self.bus_signal_watches += 1;
 
         // Set up main pipeline message handler using connect_message
+        self.stopping.store(false, Ordering::SeqCst);
+        self.flow_ended.store(false, Ordering::SeqCst);
+        let stopping = self.stopping.clone();
+        let flow_ended = self.flow_ended.clone();
         let flow_name = self.flow_name.clone();
         let events = self.events.clone();
         let cached_state = self.cached_state.clone();
         let qos_aggregator = self.qos_aggregator.clone();
+        // Weak: the bus handler is owned by the pipeline it redistributes
+        // latency for.
+        let pipeline_weak = self.pipeline.downgrade();
+        let warning_gate = Mutex::new(WarningGate::default());
+        let block_names: HashMap<String, String> = self
+            .blocks
+            .iter()
+            .map(|b| (b.id.clone(), b.name.clone().unwrap_or_else(|| b.id.clone())))
+            .collect();
+        // What the operator knows an element by: its block's name, or its own
+        // id for an element placed in the flow directly.
+        let label = move |element: &str| {
+            let block = element.split_once(':').map_or(element, |(block, _)| block);
+            format!("'{}'", block_names.get(block).map_or(block, String::as_str))
+        };
 
         let main_handler_id = bus.connect_message(None, move |_bus, msg| {
             use gst::MessageView;
@@ -102,6 +128,11 @@ impl PipelineManager {
                     let debug_info = err.debug();
                     let source = err.src().map(|s| s.name().to_string());
 
+                    // Not the flow's end: a flow can post an error and keep
+                    // running (one branch fails, the rest records on), and
+                    // its stop drains must still run. An error that stops the
+                    // flow ends it with EOS (a failing source sends one) or
+                    // takes the pipeline out of PLAYING, and either skips them.
                     error!(
                         "Pipeline error in flow '{}': {} (debug: {:?}, source: {:?})",
                         flow_name, error_msg, debug_info, source
@@ -117,6 +148,39 @@ impl PipelineManager {
                     let warning_msg = warn.error().to_string();
                     let debug_info = warn.debug();
                     let source = warn.src().map(|s| s.name().to_string());
+
+                    // The source name is kept as it is: queue3 and queue4 are
+                    // different elements. Only the debug text carries values.
+                    let key = format!(
+                        "{:?}\n{}\n{:?}",
+                        source,
+                        warning_msg,
+                        debug_info.as_deref().map(mask_digits)
+                    );
+                    let Some(suppressed) = warning_gate.lock().unwrap().check(key, Instant::now())
+                    else {
+                        return;
+                    };
+                    // An aggregator that cannot configure its latency names only
+                    // itself. Ask its inputs which ones disagree.
+                    let warning_msg = match crate::gst::latency_diagnosis::diagnose_warning(
+                        msg.src(),
+                        debug_info.as_ref().map(|d| d.as_str()),
+                        &label,
+                    ) {
+                        Some(diagnosis) => format!("{} {}.", warning_msg, diagnosis),
+                        None => warning_msg,
+                    };
+                    let warning_msg = if suppressed > 0 {
+                        format!(
+                            "{} (repeated {} times in the last {} s)",
+                            warning_msg,
+                            suppressed,
+                            WARNING_REPEAT_INTERVAL.as_secs()
+                        )
+                    } else {
+                        warning_msg
+                    };
 
                     warn!(
                         "Pipeline warning in flow '{}': {} (debug: {:?}, source: {:?})",
@@ -145,6 +209,13 @@ impl PipelineManager {
                     });
                 }
                 MessageView::Eos(_) => {
+                    flow_ended.store(true, Ordering::SeqCst);
+                    // A stop drain sends EOS through a muxer; when that reaches
+                    // the pipeline, it is the stop, not the flow ending.
+                    if stopping.load(Ordering::SeqCst) {
+                        debug!("Pipeline '{}' reached end of stream while stopping", flow_name);
+                        return;
+                    }
                     info!("Pipeline '{}' reached end of stream", flow_name);
                     events.broadcast(StromEvent::PipelineEos { flow_id });
                 }
@@ -212,6 +283,23 @@ impl PipelineManager {
                         );
                     }
                 }
+                MessageView::Latency(_) => {
+                    // An element's latency changed after the pipeline went to
+                    // PLAYING: an encoder configured itself, a sink connected.
+                    // Sinks keep the latency they were given until the
+                    // application redistributes it. Without this, every buffer
+                    // reaches a syncing sink late by the difference, and QoS
+                    // drops it upstream.
+                    let Some(pipeline) = pipeline_weak.upgrade() else {
+                        return;
+                    };
+                    if let Err(e) = pipeline.recalculate_latency() {
+                        debug!(
+                            "Pipeline '{}' could not recalculate latency: {}",
+                            flow_name, e
+                        );
+                    }
+                }
                 _ => {
                     // Ignore other message types
                 }
@@ -231,16 +319,19 @@ impl PipelineManager {
                 "Disconnecting {} message handler(s) for flow: {}",
                 handler_count, self.flow_name
             );
+            // remove_signal_watch is ref-counted — each add_signal_watch call
+            // needs exactly one matching remove, and a surplus one is a
+            // GStreamer CRITICAL. Take the count from the adds; the handler
+            // count is a different number, since a block may register a
+            // message handler without taking a watch of its own.
+            let watch_count = std::mem::take(&mut self.bus_signal_watches);
+
             // Disconnect signal handlers from the bus
             if let Some(bus) = self.pipeline.bus() {
                 for handler_id in self.block_message_handlers.drain(..) {
                     bus.disconnect(handler_id);
                 }
-                // remove_signal_watch is ref-counted — each add_signal_watch call
-                // needs a matching remove. handler_count matches the number of
-                // add_signal_watch calls: one per block connect_fn plus one in
-                // setup_bus_watch (which also adds the main handler to the list).
-                for _ in 0..handler_count {
+                for _ in 0..watch_count {
                     bus.remove_signal_watch();
                 }
             } else {
@@ -296,24 +387,19 @@ impl PipelineManager {
                             (None, element_name.clone(), None)
                         };
 
-                    // Log aggregated stats
-                    if is_falling_behind {
-                        let drop_percentage = (1.0 - avg_proportion) * 100.0;
-                        warn!(
-                            "QoS: '{}' in flow '{}' falling behind {:.1}% ({} events, avg proportion {:.3}, jitter {} ns)",
-                            element_name,
-                            flow_name,
-                            drop_percentage,
-                            element_stats.event_count,
-                            avg_proportion,
-                            element_stats.avg_jitter()
-                        );
-                    } else {
-                        debug!(
-                            "QoS: '{}' in flow '{}' OK ({} events, avg proportion {:.3})",
-                            element_name, flow_name, element_stats.event_count, avg_proportion
-                        );
-                    }
+                    // Log aggregated stats. An element posts a QoS message
+                    // when it drops a late buffer, so the count is the number
+                    // of drops, whatever the proportion. A proportion below
+                    // 1.0 means the element keeps up with time to spare, so
+                    // it is no drop rate.
+                    warn!(
+                        "QoS: '{}' in flow '{}' dropped {} late buffer(s) in the last second (avg jitter {:.1} ms, avg proportion {:.3})",
+                        element_name,
+                        flow_name,
+                        element_stats.event_count,
+                        element_stats.avg_jitter() as f64 / 1_000_000.0,
+                        avg_proportion
+                    );
 
                     // Broadcast QoS event to frontend
                     events.broadcast(StromEvent::QoSStats {

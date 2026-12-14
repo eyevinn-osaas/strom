@@ -19,7 +19,7 @@
 //!
 //! Pipeline structure per channel:
 //! ```text
-//! input_N → audioconvert → capsfilter(F32LE) → gain → hpf → gate → compressor → EQ →
+//! input_N → audioconvert → audioresample → capsfilter(F32LE, sample_rate) → gain → hpf → gate → compressor → EQ →
 //!           level_N → pre_fader_tee → audiopanorama_N → volume_N → post_fader_tee →
 //!           routing_tee_N → [group or main audiomixer]
 //!
@@ -38,6 +38,14 @@
 //! `monitor_level`, `auxN_level`, `groupN_level`) sit on the bus output,
 //! post-master.
 //!
+//! Every bus mixer (main, monitor, solo, aux, group) is followed by a
+//! `<mixer>_rate` capsfilter that pins it to the block's `sample_rate`
+//! property. The buses feed one another (aux and group AFL into solo, solo
+//! and main into monitor), and an audiomixer cannot resample, so they must
+//! agree on one rate. Left free, a bus with no input yet fixates to
+//! audiomixer's default of 44100 while one with a pinned consumer settles at
+//! that consumer's rate, and from then on no channel can link.
+//!
 //! Main bus: audiomixer → main_comp → main_eq → main_limiter → main_volume → main_level → main_out_tee
 //!
 //! Monitor bus: the solo_mixer and a tap from main_out_tee both feed a
@@ -53,12 +61,14 @@
 //! output pads don't cause NOT_LINKED flow errors. Audiomixer elements use
 //! force-live=true so unconnected input pads don't stall the pipeline.
 //!
-//! Processing uses LSP LV2 plugins when available. Falls back to identity passthrough
-//! when LV2 plugins are not installed.
+//! Processing uses the built-in strom-dsp elements, or the external LSP LV2
+//! plugins with `dsp_backend = lv2`. Falls back to identity passthrough when
+//! the LV2 plugins are not installed.
 
 mod builder;
 mod definition;
 mod elements;
+pub(crate) use elements::make_audiomixer;
 mod metering;
 mod properties;
 #[cfg(test)]
@@ -69,13 +79,13 @@ use strom_types::mixer::{
 };
 /// Level meter interval in nanoseconds (100ms)
 const METER_INTERVAL_NS: u64 = 100_000_000;
-/// EQ band type for Peaking/Bell filter (lsp-rs-equalizer enum value)
+/// EQ band type for Peaking/Bell filter (stromdsp-equalizer enum value)
 const EQ_BAND_TYPE_BELL: i32 = 7;
 
 // Public API
 pub use builder::MixerBuilder;
 pub use definition::get_blocks;
-pub use properties::translate_property_for_element;
+pub use properties::{migrate_dsp_backend, translate_property_for_element};
 
 /// Block definition ID for the audio mixer. Used by state-layer hooks that
 /// need to recognize mixer instances (e.g. the PFL/AFL → monitor-gate derivation).

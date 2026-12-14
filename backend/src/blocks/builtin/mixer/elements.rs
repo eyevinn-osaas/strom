@@ -6,12 +6,21 @@ use tracing::{error, warn};
 
 use super::properties::db_to_linear;
 use super::EQ_BAND_TYPE_BELL;
+use strom_types::mixer::{
+    DEFAULT_COMP_AUTO_MAKEUP, DEFAULT_COMP_DETECTOR, DEFAULT_GATE_HOLD, DEFAULT_GATE_REDUCTION,
+    DEFAULT_LIMITER_ATTACK, DEFAULT_LIMITER_LOOKAHEAD, DEFAULT_LIMITER_RELEASE,
+    STROMDSP_COMP_THRESHOLD_OFFSET_DB,
+};
 
 /// Cached result of checking whether audiomixer supports the force-live property.
 static AUDIOMIXER_HAS_FORCE_LIVE: OnceLock<bool> = OnceLock::new();
 
 /// Create a configured audiomixer element with force-live, latency, and start-time-selection.
-pub(super) fn make_audiomixer(
+///
+/// Shared with `builtin.liveaudiorouter`, which sums its crosspoints on the
+/// same kind of bus — one place decides how this project configures an
+/// aggregator-based audio bus.
+pub(crate) fn make_audiomixer(
     name: &str,
     force_live: bool,
     latency_ms: u64,
@@ -39,6 +48,8 @@ pub(super) fn make_audiomixer(
     // causing the aggregator to pick the absolute monotonic clock time as start
     // time and wait for an impossibly far deadline.
     mixer.set_property_from_str("start-time-selection", "zero");
+    // Selected once, at startup: a late first input must not rewind a running bus.
+    crate::gst::aggregator_start::disarm_start_time_selection(&mixer);
 
     // latency: aggregator timeout in nanoseconds
     let latency_ns = latency_ms * 1_000_000;
@@ -61,6 +72,74 @@ pub(super) fn make_audiomixer(
     Ok(mixer)
 }
 
+/// Let a channel input with nothing behind it answer upstream LATENCY queries
+/// itself: not live, no latency of its own.
+///
+/// A channel's sink pad is the block's input. Unlinked, or linked to a
+/// producer that cannot answer yet (a WHIP Input slot with no publisher,
+/// whose decodebin has not exposed a pad), the query fails at this pad, and
+/// with it every bus mixer's query: each one walks every channel chain
+/// upstream. An aggregator with `force-live` caches its upstream latency only
+/// once a query succeeds and otherwise asks again on every aggregate cycle,
+/// thousands of times a second for as long as the channel stays empty.
+///
+/// The answer contributes nothing to the combined latency, the same as
+/// GStreamer's default handling of a pad with no peer one hop further
+/// downstream: only live answers count towards the minimum and the live flag,
+/// so a not-live answer leaves both to the inputs that are fed. Answering
+/// live would make a bus without `force-live` and with non-live inputs claim
+/// to be live. A producer that can answer is asked as usual, and its
+/// answer is passed on unchanged. When it starts delivering, the first buffer
+/// on each aggregator pad makes the aggregator query again.
+///
+/// A QUERY probe: it fires per query, never per buffer.
+pub(super) fn answer_latency_for_unfed_input(element: &gst::Element) {
+    let Some(pad) = element.static_pad("sink") else {
+        return;
+    };
+    pad.add_probe(gst::PadProbeType::QUERY_UPSTREAM, |pad, info| {
+        let Some(query) = info.query_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if !matches!(query.view(), gst::QueryView::Latency(_)) {
+            return gst::PadProbeReturn::Ok;
+        }
+        let answered = pad.peer().is_some_and(|peer| peer.query(query));
+        if !answered {
+            if let gst::QueryViewMut::Latency(latency) = query.view_mut() {
+                latency.set(false, gst::ClockTime::ZERO, gst::ClockTime::NONE);
+            }
+        }
+        gst::PadProbeReturn::Handled
+    });
+}
+
+/// Create the capsfilter that follows a bus mixer and pins it to `rate`.
+/// Only the rate is fixed: format and channels stay with whatever the bus
+/// negotiates.
+pub(super) fn make_rate_pin(name: &str, rate: u32) -> Result<gst::Element, BlockBuildError> {
+    gst::ElementFactory::make("capsfilter")
+        .name(name)
+        .property(
+            "caps",
+            gst::Caps::builder("audio/x-raw")
+                .field("rate", rate as i32)
+                .build(),
+        )
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter {}: {}", name, e)))
+}
+
+/// Element factory for one of the built-in strom-dsp elements.
+fn stromdsp_factory(kind: &str) -> &'static str {
+    match kind {
+        "gate" => "stromdsp-gate",
+        "compressor" => "stromdsp-compressor",
+        "equalizer" => "stromdsp-equalizer",
+        _ => "stromdsp-limiter",
+    }
+}
+
 /// Create a gate element, falling back to identity passthrough if unavailable.
 pub(super) fn make_gate_element(
     name: &str,
@@ -70,16 +149,25 @@ pub(super) fn make_gate_element(
     release_ms: f64,
     backend: &str,
 ) -> Result<gst::Element, BlockBuildError> {
-    if backend == "rust" {
-        if let Ok(gate) = gst::ElementFactory::make("lsp-rs-gate").name(name).build() {
+    if backend == "stromdsp" {
+        if let Ok(gate) = gst::ElementFactory::make(stromdsp_factory("gate"))
+            .name(name)
+            .build()
+        {
             gate.set_property("enabled", enabled);
             gate.set_property("open-threshold", threshold_db as f32);
             gate.set_property("close-threshold", threshold_db as f32);
             gate.set_property("attack", attack_ms as f32);
             gate.set_property("release", release_ms as f32);
+            gate.set_property("hold", DEFAULT_GATE_HOLD);
+            gate.set_property("reduction", DEFAULT_GATE_REDUCTION);
             return Ok(gate);
         }
-        error!("lsp-rs-gate not available for {}, using passthrough", name);
+        error!(
+            "{} not available for {}, using passthrough",
+            stromdsp_factory("gate"),
+            name
+        );
     } else if let Ok(gate) = gst::ElementFactory::make("lsp-plug-in-plugins-lv2-gate-stereo")
         .name(name)
         .build()
@@ -98,7 +186,10 @@ pub(super) fn make_gate_element(
         }
         return Ok(gate);
     } else {
-        error!("LV2 gate not available for {}, using passthrough", name);
+        error!(
+            "LSP LV2 gate (lsp-plug-in-plugins-lv2-gate-stereo) not available for {}, using passthrough",
+            name
+        );
     }
     gst::ElementFactory::make("identity")
         .name(name)
@@ -119,21 +210,26 @@ pub(super) fn make_compressor_element(
     makeup_db: f64,
     backend: &str,
 ) -> Result<gst::Element, BlockBuildError> {
-    if backend == "rust" {
-        if let Ok(comp) = gst::ElementFactory::make("lsp-rs-compressor")
+    if backend == "stromdsp" {
+        if let Ok(comp) = gst::ElementFactory::make(stromdsp_factory("compressor"))
             .name(name)
             .build()
         {
             comp.set_property("enabled", enabled);
-            comp.set_property("threshold", db_to_linear(threshold_db) as f32);
+            let threshold_db = threshold_db + STROMDSP_COMP_THRESHOLD_OFFSET_DB;
+            // The element takes 0..=1 linear; the offset can push 0 dB past it.
+            comp.set_property("threshold", db_to_linear(threshold_db).min(1.0) as f32);
             comp.set_property("ratio", ratio as f32);
             comp.set_property("attack", attack_ms as f32);
             comp.set_property("release", release_ms as f32);
             comp.set_property("makeup-gain", db_to_linear(makeup_db) as f32);
+            comp.set_property_from_str("detector", DEFAULT_COMP_DETECTOR);
+            comp.set_property("auto-makeup", DEFAULT_COMP_AUTO_MAKEUP);
             return Ok(comp);
         }
         error!(
-            "lsp-rs-compressor not available for {}, using passthrough",
+            "{} not available for {}, using passthrough",
+            stromdsp_factory("compressor"),
             name
         );
     } else if let Ok(comp) = gst::ElementFactory::make("lsp-plug-in-plugins-lv2-compressor-stereo")
@@ -161,7 +257,7 @@ pub(super) fn make_compressor_element(
         return Ok(comp);
     } else {
         error!(
-            "LV2 compressor not available for {}, using passthrough",
+            "LSP LV2 compressor (lsp-plug-in-plugins-lv2-compressor-stereo) not available for {}, using passthrough",
             name
         );
     }
@@ -181,8 +277,8 @@ pub(super) fn make_eq_element(
     bands: &[(f64, f64, f64); 4],
     backend: &str,
 ) -> Result<gst::Element, BlockBuildError> {
-    if backend == "rust" {
-        if let Ok(eq) = gst::ElementFactory::make("lsp-rs-equalizer")
+    if backend == "stromdsp" {
+        if let Ok(eq) = gst::ElementFactory::make(stromdsp_factory("equalizer"))
             .name(name)
             .build()
         {
@@ -198,7 +294,8 @@ pub(super) fn make_eq_element(
             return Ok(eq);
         }
         error!(
-            "lsp-rs-equalizer not available for {}, using passthrough",
+            "{} not available for {}, using passthrough",
+            stromdsp_factory("equalizer"),
             name
         );
     } else if let Ok(eq) =
@@ -229,7 +326,10 @@ pub(super) fn make_eq_element(
         }
         return Ok(eq);
     } else {
-        error!("LV2 EQ not available for {}, using passthrough", name);
+        error!(
+            "LSP LV2 EQ (lsp-plug-in-plugins-lv2-para-equalizer-x8-stereo) not available for {}, using passthrough",
+            name
+        );
     }
     gst::ElementFactory::make("identity")
         .name(name)
@@ -245,17 +345,21 @@ pub(super) fn make_limiter_element(
     threshold_db: f64,
     backend: &str,
 ) -> Result<gst::Element, BlockBuildError> {
-    if backend == "rust" {
-        if let Ok(lim) = gst::ElementFactory::make("lsp-rs-limiter")
+    if backend == "stromdsp" {
+        if let Ok(lim) = gst::ElementFactory::make(stromdsp_factory("limiter"))
             .name(name)
             .build()
         {
             lim.set_property("enabled", enabled);
             lim.set_property("threshold", threshold_db as f32); // dB directly
+            lim.set_property("attack", DEFAULT_LIMITER_ATTACK);
+            lim.set_property("release", DEFAULT_LIMITER_RELEASE);
+            lim.set_property("lookahead", DEFAULT_LIMITER_LOOKAHEAD);
             return Ok(lim);
         }
         error!(
-            "lsp-rs-limiter not available for {}, using passthrough",
+            "{} not available for {}, using passthrough",
+            stromdsp_factory("limiter"),
             name
         );
     } else if let Ok(lim) = gst::ElementFactory::make("lsp-plug-in-plugins-lv2-limiter-stereo")
@@ -270,7 +374,10 @@ pub(super) fn make_limiter_element(
         }
         return Ok(lim);
     } else {
-        error!("LV2 limiter not available for {}, using passthrough", name);
+        error!(
+            "LSP LV2 limiter (lsp-plug-in-plugins-lv2-limiter-stereo) not available for {}, using passthrough",
+            name
+        );
     }
     gst::ElementFactory::make("identity")
         .name(name)

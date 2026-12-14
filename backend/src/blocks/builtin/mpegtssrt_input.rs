@@ -5,7 +5,7 @@
 //!
 //! Pipeline structure (decode=true, default):
 //! ```text
-//! srtsrc -> decodebin -> deinterlace -> video_output (identity) -> [external video_out]
+//! srtsrc -> decodebin -> [deinterlace] -> video_output (identity) -> [external video_out]
 //!                     -> audioconvert -> audioresample -> audio_output_0 (identity) -> [external audio_out_0]
 //! ```
 //!
@@ -17,15 +17,37 @@
 //!
 //! Both `decodebin` and `tsdemux` have dynamic pads — uses `connect_pad_added`
 //! to link to identity elements based on caps (video/ or audio/).
+//!
+//! In decode mode the `decodebin` starts with its state locked and joins the
+//! pipeline when SRT data first arrives (see `prepare_idle_decodebin`).
+//!
+//! By default the first audio streams to arrive take the audio outputs in
+//! order. With `map_audio_by_pid`, `audio_out_k` carries the k-th audio stream
+//! in PID order instead (see [`audio_by_pid`]).
+//!
+//! With `ignore_pcr` and `arrival_retiming` (both default), tsdemux's output is
+//! retimed from when the SRT data arrives (see `gst::ts_arrival_clock`).
 
+pub mod audio_by_pid;
+
+use self::audio_by_pid::PidOrderedAudio;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+use crate::gst::ts_arrival_clock::{self, ArrivalClock};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use strom_types::srt_relay::redact_srt_uri;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue, *};
 use tracing::{debug, error, info, warn};
+
+/// The latency tsdemux uses, and reports, when its `latency` property is
+/// negative: `if (latency < 0) latency = 700;` in tsdemux.c.
+const TSDEMUX_LATENCY_FOR_NEGATIVE_MS: i64 = 700;
+
+/// Block definition id; also selects the block's role on the SRT relay.
+const BLOCK_DEFINITION_ID: &str = "builtin.mpegtssrt_input";
 
 /// MPEG-TS/SRT Input block builder.
 pub struct MpegTsSrtInputBuilder;
@@ -95,7 +117,7 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
         &self,
         instance_id: &str,
         properties: &HashMap<String, PropertyValue>,
-        _ctx: &BlockBuildContext,
+        ctx: &BlockBuildContext,
     ) -> Result<BlockBuildResult, BlockBuildError> {
         let decode = properties
             .get("decode")
@@ -118,6 +140,9 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 _ => None,
             })
             .unwrap_or_else(|| DEFAULT_SRT_INPUT_URI.to_string());
+        super::srt_uri_check::check_srt_uri_query("srt_uri", &srt_uri)?;
+        // `srt+relay://<id>` dials out to the configured SRT relay.
+        let srt_uri = ctx.resolve_srt_uri(instance_id, &srt_uri, BLOCK_DEFINITION_ID)?;
 
         // Get SRT latency
         let latency = properties
@@ -149,6 +174,23 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             })
             .unwrap_or(true);
 
+        let arrival_retiming = properties
+            .get("arrival_retiming")
+            .and_then(|v| match v {
+                PropertyValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_TS_ARRIVAL_RETIMING);
+
+        let arrival_margin_ms = properties
+            .get("arrival_margin_ms")
+            .and_then(|v| match v {
+                PropertyValue::UInt(u) => Some((*u).min(10_000) as i64),
+                PropertyValue::Int(i) => Some((*i).clamp(0, 10_000)),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_TS_ARRIVAL_MARGIN_MS);
+
         // Get number of video and audio tracks
         let num_video_tracks = properties
             .get("num_video_tracks")
@@ -167,6 +209,14 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 _ => None,
             })
             .unwrap_or(1);
+
+        let map_audio_by_pid = properties
+            .get("map_audio_by_pid")
+            .and_then(|v| match v {
+                PropertyValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_MPEGTSSRT_MAP_AUDIO_BY_PID);
 
         // Create srtsrc
         let src_id = format!("{}:srtsrc", instance_id);
@@ -216,8 +266,37 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
 
         info!(
             "SRT source configured: uri={}, latency={}ms, tsdemux_latency={}ms, ignore_pcr={}, keep-listening={}, auto-reconnect={}, wait-for-connection={}",
-            srt_uri, latency, tsdemux_latency, ignore_pcr, keep_listening, auto_reconnect, wait_for_connection
+            redact_srt_uri(&srt_uri), latency, tsdemux_latency, ignore_pcr, keep_listening, auto_reconnect, wait_for_connection
         );
+
+        // With ignore-pcr, tsdemux anchors its timestamps once, on the first PES
+        // it parses. Re-anchor them from when the SRT data arrives instead.
+        // The budget is the latency srtsrc and tsdemux report: the configured
+        // SRT latency, whatever SRT negotiates with the peer.
+        let arrival_clock = (ignore_pcr && arrival_retiming).then(|| {
+            let tsdemux_reported_ms = if tsdemux_latency < 0 {
+                TSDEMUX_LATENCY_FOR_NEGATIVE_MS
+            } else {
+                tsdemux_latency as i64
+            };
+            let budget_ns = (latency.max(0) as i64 + tsdemux_reported_ms) * 1_000_000;
+            let clock = Arc::new(ArrivalClock::new(arrival_margin_ms * 1_000_000, budget_ns));
+            if let Some(pad) = srtsrc.static_pad("src") {
+                ts_arrival_clock::watch_arrivals(&pad, &clock);
+            }
+            for signal in ["caller-added", "caller-removed"] {
+                let clock = clock.clone();
+                srtsrc.connect(signal, false, move |_| {
+                    clock.on_caller_change();
+                    None
+                });
+            }
+            info!(
+                "MPEGTSSRT Input {}: retiming from arrival, margin {}ms",
+                instance_id, arrival_margin_ms
+            );
+            clock
+        });
 
         // Create demux/decode element
         // NOTE (2026-03-02): Using decodebin (v2) instead of decodebin3 because decodebin3
@@ -233,6 +312,7 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
 
             // Catch tsdemux when decodebin creates it internally, and set its properties.
             let instance_for_deep = instance_id.to_string();
+            let clock_for_deep = arrival_clock.clone();
             element.connect("deep-element-added", false, move |args| {
                 let added: gst::Element = args[2].get().unwrap();
                 let factory = added.factory();
@@ -242,6 +322,9 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                         if ignore_pcr && added.has_property("ignore-pcr") {
                             added.set_property("ignore-pcr", true);
                         }
+                        if let Some(clock) = &clock_for_deep {
+                            ts_arrival_clock::retime_demuxer(&added, clock, &instance_for_deep);
+                        }
                         info!(
                             "MPEGTSSRT Input {}: Set tsdemux latency={}ms, ignore-pcr={} (inside decodebin)",
                             instance_for_deep, tsdemux_latency, ignore_pcr
@@ -250,6 +333,9 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 }
                 None
             });
+
+            prepare_idle_decodebin(&element);
+            activate_decodebin_on_first_data(&srtsrc, &element, instance_id);
 
             (id, element)
         } else {
@@ -262,6 +348,9 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
             if ignore_pcr && element.has_property("ignore-pcr") {
                 element.set_property("ignore-pcr", true);
             }
+            if let Some(clock) = &arrival_clock {
+                ts_arrival_clock::retime_demuxer(&element, clock, instance_id);
+            }
             (id, element)
         };
 
@@ -271,7 +360,7 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
         ];
 
         // Create video output identity elements
-        let mut video_guards = Vec::new();
+        let mut video_slots = OutputSlots::default();
         for i in 0..num_video_tracks {
             let element_id = if num_video_tracks == 1 {
                 format!("{}:video_output", instance_id)
@@ -286,13 +375,14 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                     BlockBuildError::ElementCreation(format!("video identity {}: {}", i, e))
                 })?;
 
-            let guard = Arc::new(AtomicBool::new(false));
-            video_guards.push((identity.downgrade(), guard));
+            video_slots.push(&identity);
             elements.push((element_id, identity));
         }
 
         // Create audio output identity elements
-        let mut audio_guards = Vec::new();
+        let mut audio_slots = OutputSlots::default();
+        let mut pid_targets = Vec::new();
+        let mut internal_links = Vec::new();
         for i in 0..num_audio_tracks {
             let element_id = format!("{}:audio_output_{}", instance_id, i);
 
@@ -303,10 +393,32 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                     BlockBuildError::ElementCreation(format!("audio identity {}: {}", i, e))
                 })?;
 
-            let guard = Arc::new(AtomicBool::new(false));
-            audio_guards.push((identity.downgrade(), guard));
+            if !map_audio_by_pid {
+                audio_slots.push(&identity);
+            } else if decode {
+                // PID-ordered outputs are fed by a tee per stream, so each
+                // output has its own fixed convert chain.
+                let (head, chain) = audio_convert_chain(instance_id, i)?;
+                internal_links.push((
+                    ElementPadRef::pad(&chain[1].0, "src"),
+                    ElementPadRef::pad(&element_id, "sink"),
+                ));
+                internal_links.push((
+                    ElementPadRef::pad(&chain[0].0, "src"),
+                    ElementPadRef::pad(&chain[1].0, "sink"),
+                ));
+                pid_targets.push((format!("audio_out_{}", i), head));
+                elements.extend(chain);
+            } else {
+                let sink = identity.static_pad("sink").ok_or_else(|| {
+                    BlockBuildError::ElementCreation(format!("audio identity {}: no sink pad", i))
+                })?;
+                pid_targets.push((format!("audio_out_{}", i), sink));
+            }
             elements.push((element_id, identity));
         }
+        let pid_audio = map_audio_by_pid
+            .then(|| Arc::new(Mutex::new(PidOrderedAudio::new(instance_id, pid_targets))));
 
         // Setup dynamic pad linking
         // Both decodebin and tsdemux emit pad-added signals for their output pads.
@@ -317,6 +429,11 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
         let mode_label = if decode { "decode" } else { "passthrough" };
         let mode_label_owned = mode_label.to_string();
 
+        let video_slots = Arc::new(Mutex::new(video_slots));
+        let audio_slots = Arc::new(Mutex::new(audio_slots));
+        let removed_video_slots = video_slots.clone();
+        let removed_audio_slots = audio_slots.clone();
+        let added_pid_audio = pid_audio.clone();
         demux_element.connect_pad_added(move |element, pad| {
             let caps = pad.current_caps().or_else(|| {
                 let query_caps = pad.query_caps(None);
@@ -351,115 +468,92 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
                 caps_name.as_deref().unwrap_or("unknown")
             );
 
-            if is_video {
-                for (weak_identity, guard) in &video_guards {
-                    if guard.swap(true, Ordering::SeqCst) {
-                        continue;
-                    }
-
-                    if let Some(identity) = weak_identity.upgrade() {
-                        if decode {
-                            // Decode mode: insert videoconvert between decodebin and identity
-                            if let Err(e) =
-                                link_decoded_video(element, pad, &identity, &instance_id_clone)
-                            {
-                                error!(
-                                    "MPEGTSSRT Input {}: Failed to link decoded video pad {}: {}",
-                                    instance_id_clone, pad_name, e
-                                );
-                                guard.store(false, Ordering::SeqCst);
-                                continue;
-                            }
-                        } else {
-                            // Passthrough mode: link directly
-                            if let Some(sink_pad) = identity.static_pad("sink") {
-                                if let Err(e) = pad.link(&sink_pad) {
-                                    error!(
-                                        "MPEGTSSRT Input {}: Failed to link video pad {}: {:?}",
-                                        instance_id_clone, pad_name, e
-                                    );
-                                    guard.store(false, Ordering::SeqCst);
-                                    continue;
-                                }
-                            }
-                        }
-                        info!(
-                            "MPEGTSSRT Input {}: Linked video pad {} -> {}",
-                            instance_id_clone,
-                            pad_name,
-                            identity.name()
-                        );
-                        return;
-                    }
+            if is_audio {
+                if let Some(pid_audio) = &added_pid_audio {
+                    pid_audio
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pad_added(element, pad);
+                    return;
                 }
-                warn!(
-                    "MPEGTSSRT Input {}: No available video output for pad {}",
-                    instance_id_clone, pad_name
-                );
-            } else if is_audio {
-                for (weak_identity, guard) in &audio_guards {
-                    if guard.swap(true, Ordering::SeqCst) {
-                        continue;
-                    }
-
-                    if let Some(identity) = weak_identity.upgrade() {
-                        if decode {
-                            // Decode mode: insert audioconvert + audioresample
-                            if let Err(e) =
-                                link_decoded_audio(element, pad, &identity, &instance_id_clone)
-                            {
-                                error!(
-                                    "MPEGTSSRT Input {}: Failed to link decoded audio pad {}: {}",
-                                    instance_id_clone, pad_name, e
-                                );
-                                guard.store(false, Ordering::SeqCst);
-                                continue;
-                            }
-                        } else {
-                            // Passthrough mode: link directly
-                            if let Some(sink_pad) = identity.static_pad("sink") {
-                                if let Err(e) = pad.link(&sink_pad) {
-                                    error!(
-                                        "MPEGTSSRT Input {}: Failed to link audio pad {}: {:?}",
-                                        instance_id_clone, pad_name, e
-                                    );
-                                    guard.store(false, Ordering::SeqCst);
-                                    continue;
-                                }
-                            }
-                        }
-                        info!(
-                            "MPEGTSSRT Input {}: Linked audio pad {} -> {}",
-                            instance_id_clone,
-                            pad_name,
-                            identity.name()
-                        );
-                        return;
-                    }
-                }
-                warn!(
-                    "MPEGTSSRT Input {}: No available audio output for pad {}",
-                    instance_id_clone, pad_name
-                );
-            } else {
-                debug!(
-                    "MPEGTSSRT Input {}: Ignoring pad {} with caps {}",
-                    instance_id_clone,
-                    pad_name,
-                    caps_name.as_deref().unwrap_or("unknown")
-                );
             }
+
+            let (slots, first_link, media) = match (is_video, is_audio, decode) {
+                (true, _, true) => (&video_slots, link_decoded_video as FirstLink, "video"),
+                (true, _, false) => (&video_slots, link_passthrough as FirstLink, "video"),
+                (_, true, true) => (&audio_slots, link_decoded_audio as FirstLink, "audio"),
+                (_, true, false) => (&audio_slots, link_passthrough as FirstLink, "audio"),
+                _ => {
+                    debug!(
+                        "MPEGTSSRT Input {}: Ignoring pad {} with caps {}",
+                        instance_id_clone,
+                        pad_name,
+                        caps_name.as_deref().unwrap_or("unknown")
+                    );
+                    return;
+                }
+            };
+
+            link_to_output(slots, element, pad, first_link, media, &instance_id_clone);
         });
 
+        // A removed pad is already unlinked, so the output it fed is free.
+        // Its caps may be gone, so both media are checked.
+        let instance_id_clone = instance_id.to_string();
+        let removed_pid_audio = pid_audio.clone();
+        demux_element.connect_pad_removed(move |element, pad| {
+            if let Some(pid_audio) = &removed_pid_audio {
+                pid_audio
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pad_removed(element, pad);
+            }
+            release_output(
+                &removed_video_slots,
+                element,
+                pad,
+                "video",
+                &instance_id_clone,
+            );
+            release_output(
+                &removed_audio_slots,
+                element,
+                pad,
+                "audio",
+                &instance_id_clone,
+            );
+        });
+
+        // The demuxer has added every pad of a stream list: rank the audio
+        // pads by PID.
+        if let Some(pid_audio) = pid_audio {
+            demux_element.connect_no_more_pads(move |element| {
+                let message = pid_audio
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .no_more_pads(element);
+                if let Some(message) = message {
+                    let _ = element.post_message(message);
+                }
+            });
+        }
+
         // Internal link: srtsrc -> decodebin/tsdemux
-        let internal_links = vec![(
+        internal_links.push((
             ElementPadRef::pad(&src_id, "src"),
             ElementPadRef::pad(&demux_id, "sink"),
-        )];
+        ));
 
         info!(
-            "Created MPEG-TS/SRT Input block ({}) with {} video output(s) and {} audio output(s)",
-            mode_label, num_video_tracks, num_audio_tracks
+            "Created MPEG-TS/SRT Input block ({}) with {} video output(s) and {} audio output(s){}",
+            mode_label,
+            num_video_tracks,
+            num_audio_tracks,
+            if map_audio_by_pid {
+                ", audio outputs in PID order"
+            } else {
+                ""
+            }
         );
 
         Ok(BlockBuildResult {
@@ -471,12 +565,247 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
     }
 }
 
-/// decodebin (raw) pad -> deinterlace -> identity
+/// The outputs of one medium, in the order of their `identity` elements.
+#[derive(Default)]
+struct OutputSlots {
+    slots: Vec<OutputSlot>,
+    /// Pads that arrived while every output was fed, oldest first. Each takes
+    /// the first output a removed pad leaves.
+    parked: Vec<ParkedPad>,
+}
+
+/// One output: the `identity` it ends in, and the pad a demuxer pad links into.
+///
+/// Only weak references: the slots live in the demuxer's pad closures, which
+/// the demuxer owns.
+struct OutputSlot {
+    identity: gst::glib::WeakRef<gst::Element>,
+    /// Where a demuxer pad links: the identity's sink pad in passthrough, the
+    /// head of the convert chain in decode mode. `None` until the first link
+    /// builds it. Its peer is the pad currently feeding this output.
+    target: Option<gst::glib::WeakRef<gst::Pad>>,
+}
+
+/// A demuxer pad waiting for an output.
+struct ParkedPad {
+    pad: gst::glib::WeakRef<gst::Pad>,
+    first_link: FirstLink,
+}
+
+impl OutputSlots {
+    fn push(&mut self, identity: &gst::Element) {
+        self.slots.push(OutputSlot {
+            identity: identity.downgrade(),
+            target: None,
+        });
+    }
+}
+
+impl OutputSlot {
+    fn target(&self) -> Option<gst::Pad> {
+        self.target.as_ref().and_then(|t| t.upgrade())
+    }
+}
+
+/// Builds the first link from a demuxer pad into an output `identity`.
+type FirstLink = fn(&gst::Element, &gst::Pad, &gst::Element, &str) -> Result<(), String>;
+
+/// Link a new demuxer pad to one of a medium's outputs, or park it until one
+/// is free.
+///
+/// The first pads of a medium take its outputs in order, and further pads
+/// wait: with one audio output and two audio streams, the first stream plays.
+///
+/// A demuxer replaces its pad when a reconnecting caller's stream moves a PID
+/// or changes codec, and the two demuxers do it in opposite orders:
+/// - `decodebin` removes the old pad first, which unlinks it, so the output is
+///   free again. The new pad links into the chain the old one fed, which is
+///   still linked to the identity.
+/// - `tsdemux` adds the new pad first. It is parked, and takes the output when
+///   the old pad is removed (see [`release_output`]).
+fn link_to_output(
+    slots: &Mutex<OutputSlots>,
+    element: &gst::Element,
+    pad: &gst::Pad,
+    first_link: FirstLink,
+    media: &str,
+    instance_id: &str,
+) {
+    let mut state = slots.lock().unwrap_or_else(|e| e.into_inner());
+    if link_free_output(&mut state, element, pad, first_link, media, instance_id) {
+        return;
+    }
+    state.parked.push(ParkedPad {
+        pad: pad.downgrade(),
+        first_link,
+    });
+    info!(
+        "MPEGTSSRT Input {}: Every {} output is fed, pad {} waits for one to free up",
+        instance_id,
+        media,
+        pad.name()
+    );
+}
+
+/// After the demuxer removed a pad: forget it if it was parked, and give any
+/// output it fed to the pad parked longest.
+fn release_output(
+    slots: &Mutex<OutputSlots>,
+    element: &gst::Element,
+    removed: &gst::Pad,
+    media: &str,
+    instance_id: &str,
+) {
+    let mut state = slots.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .parked
+        .retain(|parked| parked.pad.upgrade().is_some_and(|p| &p != removed));
+
+    while let Some(parked) = state.parked.first() {
+        let first_link = parked.first_link;
+        let Some(pad) = parked.pad.upgrade() else {
+            state.parked.remove(0);
+            continue;
+        };
+        if !link_free_output(&mut state, element, &pad, first_link, media, instance_id) {
+            break;
+        }
+        state.parked.remove(0);
+    }
+}
+
+/// Link `pad` to the first output nothing feeds: never linked, or its feeder
+/// was removed. Returns `false` if every output is fed.
+fn link_free_output(
+    state: &mut OutputSlots,
+    element: &gst::Element,
+    pad: &gst::Pad,
+    first_link: FirstLink,
+    media: &str,
+    instance_id: &str,
+) -> bool {
+    for slot in state.slots.iter_mut() {
+        let Some(identity) = slot.identity.upgrade() else {
+            continue;
+        };
+        let result = match slot.target() {
+            Some(target) if target.peer().is_some() => continue,
+            Some(target) => pad
+                .link(&target)
+                .map(|_| ())
+                .map_err(|e| format!("{:?}", e)),
+            None => first_link(element, pad, &identity, instance_id),
+        };
+        if let Err(e) = result {
+            error!(
+                "MPEGTSSRT Input {}: Failed to link {} pad {}: {}",
+                instance_id,
+                media,
+                pad.name(),
+                e
+            );
+            continue;
+        }
+        slot.target = pad.peer().map(|p| p.downgrade());
+        info!(
+            "MPEGTSSRT Input {}: Linked {} pad {} -> {}",
+            instance_id,
+            media,
+            pad.name(),
+            identity.name()
+        );
+        return true;
+    }
+    false
+}
+
+/// tsdemux pad -> identity, no conversion.
+fn link_passthrough(
+    _element: &gst::Element,
+    src_pad: &gst::Pad,
+    identity: &gst::Element,
+    _instance_id: &str,
+) -> Result<(), String> {
+    let sink_pad = identity
+        .static_pad("sink")
+        .ok_or("identity has no sink pad")?;
+    src_pad
+        .link(&sink_pad)
+        .map(|_| ())
+        .map_err(|e| format!("{:?}", e))
+}
+
+/// Keep an SRT input with no peer from holding the pipeline out of PLAYING.
+///
+/// A `decodebin` cannot complete READY->PAUSED until data arrives and it can
+/// typefind, and a pipeline with any child still ASYNC never completes its own
+/// transition. A listener whose caller has not connected (or a caller whose
+/// listener is not up) delivers no data.
+/// - Locked state keeps the decodebin out of the pipeline's state changes
+///   until `activate_decodebin_on_first_data` brings it in.
+/// - `async-handling` makes the decodebin absorb its own ASYNC once unlocked,
+///   so activating it in a running pipeline cannot pull that pipeline back
+///   out of PLAYING while it typefinds.
+fn prepare_idle_decodebin(decodebin: &gst::Element) {
+    decodebin.set_property("async-handling", true);
+    decodebin.set_locked_state(true);
+}
+
+/// Unlock the decodebin when `srtsrc` is about to push its first data.
+///
+/// `srtsrc` pushes STREAM_START as soon as its streaming task starts, peer or
+/// no peer, and nothing else until it has read data. Every later event (the
+/// SEGMENT, or a STREAM_START retried ahead of it) precedes the first buffer,
+/// so the decodebin is activated from the streaming thread before any buffer
+/// can reach its stopped decoder. Activation happens once; after that the
+/// decodebin stays in the pipeline across caller disconnects and reconnects.
+fn activate_decodebin_on_first_data(
+    srtsrc: &gst::Element,
+    decodebin: &gst::Element,
+    instance_id: &str,
+) {
+    let Some(src_pad) = srtsrc.static_pad("src") else {
+        warn!(
+            "MPEGTSSRT Input {}: srtsrc has no src pad; decodebin left unlocked",
+            instance_id
+        );
+        decodebin.set_locked_state(false);
+        return;
+    };
+
+    let decodebin_weak = decodebin.downgrade();
+    let instance_id = instance_id.to_string();
+    let startup_stream_start_seen = AtomicBool::new(false);
+    src_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_pad, info| {
+        let is_stream_start = matches!(info.data, Some(gst::PadProbeData::Event(ref e)) if e.type_() == gst::EventType::StreamStart);
+        if is_stream_start && !startup_stream_start_seen.swap(true, Ordering::SeqCst) {
+            return gst::PadProbeReturn::Ok;
+        }
+
+        let Some(decodebin) = decodebin_weak.upgrade() else {
+            return gst::PadProbeReturn::Remove;
+        };
+        decodebin.set_locked_state(false);
+        match decodebin.sync_state_with_parent() {
+            Ok(()) => info!(
+                "MPEGTSSRT Input {}: SRT data arriving, activated decodebin",
+                instance_id
+            ),
+            Err(e) => error!(
+                "MPEGTSSRT Input {}: failed to sync decodebin with pipeline state: {}",
+                instance_id, e
+            ),
+        }
+        gst::PadProbeReturn::Remove
+    });
+}
+
+/// decodebin (raw) pad -> [deinterlace] -> identity
 ///
 /// The GL-based vision mixer rejects interlaced frames at `glupload`, so
-/// interlaced broadcast feeds (e.g. 1080i50) are deinterlaced here. See
-/// [`super::decode_chain::link_raw_video_through_deinterlace`] for how the
-/// deinterlace mode is chosen from the negotiated caps.
+/// interlaced broadcast feeds (e.g. 1080i50) are deinterlaced here. A
+/// progressive stream skips `deinterlace`, so a GPU decoder's frames stay in
+/// GPU memory. See [`super::decode_chain::link_raw_video`].
 fn link_decoded_video(
     element: &gst::Element,
     src_pad: &gst::Pad,
@@ -488,20 +817,7 @@ fn link_decoded_video(
         .and_then(|p| p.downcast::<gst::Bin>().ok())
         .ok_or("parent is not a Bin")?;
 
-    super::decode_chain::link_raw_video_through_deinterlace(
-        &bin,
-        src_pad,
-        identity,
-        instance_id,
-        &src_pad.name(),
-    )?;
-
-    debug!(
-        "MPEGTSSRT Input {}: Inserted deinterlace for pad {}",
-        instance_id,
-        src_pad.name()
-    );
-    Ok(())
+    super::decode_chain::link_raw_video(&bin, src_pad, identity, instance_id, &src_pad.name())
 }
 
 /// Dynamically insert audioconvert + audioresample between a decoded audio pad and an identity element.
@@ -572,6 +888,31 @@ fn link_decoded_audio(
     Ok(())
 }
 
+/// `audioconvert -> audioresample` for PID-ordered output `index` in decode
+/// mode. Returns the chain's sink pad and its elements, convert first.
+fn audio_convert_chain(
+    instance_id: &str,
+    index: usize,
+) -> Result<(gst::Pad, Vec<(String, gst::Element)>), BlockBuildError> {
+    let convert_id = format!("{}:audioconvert_out_{}", instance_id, index);
+    let resample_id = format!("{}:audioresample_out_{}", instance_id, index);
+    let audioconvert = gst::ElementFactory::make("audioconvert")
+        .name(&convert_id)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("audioconvert: {}", e)))?;
+    let audioresample = gst::ElementFactory::make("audioresample")
+        .name(&resample_id)
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("audioresample: {}", e)))?;
+    let head = audioconvert.static_pad("sink").ok_or_else(|| {
+        BlockBuildError::ElementCreation("audioconvert has no sink pad".to_string())
+    })?;
+    Ok((
+        head,
+        vec![(convert_id, audioconvert), (resample_id, audioresample)],
+    ))
+}
+
 /// Get metadata for MPEG-TS/SRT input blocks (for UI/API).
 pub fn get_blocks() -> Vec<BlockDefinition> {
     vec![mpegtssrt_input_definition()]
@@ -580,7 +921,7 @@ pub fn get_blocks() -> Vec<BlockDefinition> {
 /// Get MPEG-TS/SRT Input block definition (metadata only).
 fn mpegtssrt_input_definition() -> BlockDefinition {
     BlockDefinition {
-        id: "builtin.mpegtssrt_input".to_string(),
+        id: BLOCK_DEFINITION_ID.to_string(),
         name: "MPEG-TS/SRT Input".to_string(),
         description: "Receives an SRT stream carrying MPEG Transport Stream and demuxes it into separate video and audio outputs. Supports decode (default) and passthrough modes.".to_string(),
         category: "Inputs".to_string(),
@@ -598,6 +939,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "num_audio_tracks".to_string(),
@@ -612,10 +954,26 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },            ExposedProperty {
+                name: "map_audio_by_pid".to_string(),
+                label: "Map Audio by PID".to_string(),
+                description: "Feed audio_out_k from the k-th audio stream in ascending PID order, in both modes and across reconnects. An output with no stream of its own carries the first audio stream. Off (default): the first audio streams to arrive take the outputs in order.".to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(DEFAULT_MPEGTSSRT_MAP_AUDIO_BY_PID)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "map_audio_by_pid".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
                 name: "srt_uri".to_string(),
                 label: "SRT URI".to_string(),
-                description: "SRT URI (e.g., 'srt://:4000?mode=listener' or 'srt://192.0.2.1:4000?mode=caller')".to_string(),
+                description: "SRT URI, e.g. 'srt://:4000?mode=listener', 'srt://192.0.2.1:4000?mode=caller', or 'srt+relay://<id>' to receive via the SRT relay".to_string(),
                 property_type: PropertyType::String,
                 default_value: Some(PropertyValue::String(
                     DEFAULT_SRT_INPUT_URI.to_string(),
@@ -627,6 +985,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "latency".to_string(),
@@ -641,6 +1000,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "wait_for_connection".to_string(),
@@ -655,6 +1015,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "auto_reconnect".to_string(),
@@ -669,6 +1030,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "keep_listening".to_string(),
@@ -683,6 +1045,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "decode".to_string(),
@@ -697,6 +1060,7 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },            ExposedProperty {
                 name: "tsdemux_latency".to_string(),
                 label: "TS Demux Latency (ms)".to_string(),
@@ -710,11 +1074,12 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "ignore_pcr".to_string(),
                 label: "Ignore PCR".to_string(),
-                description: "Ignore PCR (Program Clock Reference) timestamps in the MPEG-TS stream. Recommended for live pipelines where SRT already handles clock recovery and jitter. Disabling PCR avoids unnecessary timestamp adjustments.".to_string(),
+                description: "Ignore PCR (Program Clock Reference) timestamps in the MPEG-TS stream. Recommended: many senders get PCR wrong. With Retime From Arrival the timestamps then follow when the data arrives.".to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(true)),
                 mapping: PropertyMapping {
@@ -724,6 +1089,37 @@ fn mpegtssrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: "arrival_retiming".to_string(),
+                label: "Retime From Arrival".to_string(),
+                description: "With Ignore PCR, time the stream from when its data arrives. Off: tsdemux anchors once on the first packet and keeps that error for the whole connection.".to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(DEFAULT_TS_ARRIVAL_RETIMING)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "arrival_retiming".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: "arrival_margin_ms".to_string(),
+                label: "Arrival Margin (ms)".to_string(),
+                description: "With Retime From Arrival: jitter margin in ms kept inside the SRT latency. Late data moves the timing forward.".to_string(),
+                property_type: PropertyType::Int,
+                default_value: Some(PropertyValue::Int(DEFAULT_TS_ARRIVAL_MARGIN_MS)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "arrival_margin_ms".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {

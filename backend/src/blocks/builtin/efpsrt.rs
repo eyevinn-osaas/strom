@@ -7,6 +7,7 @@
 //! - Dynamic parser insertion for video (h264parse/h265parse with config-interval=1)
 //! - Dynamic audio chain: supports raw audio (encodes to Opus) and encoded formats
 //! - Configurable inputs: 1 video input + 1-32 audio inputs (default: 1 audio)
+//! - Optional embedded-data inputs carried on EFP's `embed_%u` pads (default: 0)
 //! - SRT with auto-reconnect and configurable latency
 //! - Configurable MTU for EFP fragmentation
 //!
@@ -26,14 +27,46 @@
 //! Audio (other)   -> identity -> efpmux
 //! ```
 
+use super::refusal::{refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use strom_types::srt_relay::redact_srt_uri;
 use strom_types::{block::*, element::ElementPadRef, PropertyValue, *};
 use tracing::{debug, error, info, warn};
+
+/// Block definition id; also selects the block's role on the SRT relay.
+const BLOCK_DEFINITION_ID: &str = "builtin.efpsrt_output";
+
+const BLOCK_NAME: &str = "EFP/SRT Output";
+
+/// Read a track-count property, returning `None` when it is absent, not a
+/// number, or negative, so the caller applies its own default.
+///
+/// `usize::try_from` rather than `as usize`: every track count feeds a
+/// `for i in 0..n` loop that allocates an element per iteration, and a negative
+/// `Int` cast with `as` becomes `usize::MAX`.
+pub fn track_count(properties: &HashMap<String, PropertyValue>, name: &str) -> Option<usize> {
+    properties.get(name).and_then(|v| match v {
+        PropertyValue::UInt(u) => usize::try_from(*u).ok(),
+        PropertyValue::Int(i) => usize::try_from(*i).ok(),
+        _ => None,
+    })
+}
+
+/// The suffix of a video track's element names, matching the internal element
+/// ids `get_external_pads` gives the video pads: none for a single track
+/// (`video_input`), `_{index}` otherwise (`video_input_0`, `video_input_1`, ...).
+fn video_track_suffix(num_video_tracks: usize, index: usize) -> String {
+    if num_video_tracks == 1 {
+        String::new()
+    } else {
+        format!("_{}", index)
+    }
+}
 
 /// EFP/SRT Output block builder.
 pub struct EfpSrtOutputBuilder;
@@ -43,23 +76,11 @@ impl BlockBuilder for EfpSrtOutputBuilder {
         &self,
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
-        let num_video_tracks = properties
-            .get("num_video_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_video_tracks = track_count(properties, "num_video_tracks").unwrap_or(1);
 
-        let num_audio_tracks = properties
-            .get("num_audio_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_audio_tracks = track_count(properties, "num_audio_tracks").unwrap_or(1);
+
+        let num_data_tracks = track_count(properties, "num_data_tracks").unwrap_or(0);
 
         let mut inputs = Vec::new();
 
@@ -72,11 +93,10 @@ impl BlockBuilder for EfpSrtOutputBuilder {
                     format!("video_in_{}", i)
                 },
                 media_type: MediaType::Video,
-                internal_element_id: if num_video_tracks == 1 {
-                    "video_input".to_string()
-                } else {
-                    format!("video_input_{}", i)
-                },
+                internal_element_id: format!(
+                    "video_input{}",
+                    video_track_suffix(num_video_tracks, i)
+                ),
                 internal_pad_name: "sink".to_string(),
             });
         }
@@ -91,6 +111,16 @@ impl BlockBuilder for EfpSrtOutputBuilder {
             });
         }
 
+        for i in 0..num_data_tracks {
+            inputs.push(ExternalPad {
+                label: Some(format!("D{}", i)),
+                name: format!("data_in_{}", i),
+                media_type: MediaType::Generic,
+                internal_element_id: format!("data_input_{}", i),
+                internal_pad_name: "sink".to_string(),
+            });
+        }
+
         Some(ExternalPads {
             inputs,
             outputs: vec![],
@@ -101,7 +131,7 @@ impl BlockBuilder for EfpSrtOutputBuilder {
         &self,
         instance_id: &str,
         properties: &HashMap<String, PropertyValue>,
-        _ctx: &BlockBuildContext,
+        ctx: &BlockBuildContext,
     ) -> Result<BlockBuildResult, BlockBuildError> {
         info!("Building EFP/SRT Output block instance: {}", instance_id);
 
@@ -112,6 +142,9 @@ impl BlockBuilder for EfpSrtOutputBuilder {
                 _ => None,
             })
             .unwrap_or_else(|| DEFAULT_SRT_OUTPUT_URI.to_string());
+        super::srt_uri_check::check_srt_uri_query("srt_uri", &srt_uri)?;
+        // `srt+relay://<id>` dials out to the configured SRT relay.
+        let srt_uri = ctx.resolve_srt_uri(instance_id, &srt_uri, BLOCK_DEFINITION_ID)?;
 
         let latency = properties
             .get("latency")
@@ -155,23 +188,11 @@ impl BlockBuilder for EfpSrtOutputBuilder {
             })
             .unwrap_or(DEFAULT_EFP_MTU);
 
-        let num_video_tracks = properties
-            .get("num_video_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_video_tracks = track_count(properties, "num_video_tracks").unwrap_or(1);
 
-        let num_audio_tracks = properties
-            .get("num_audio_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_audio_tracks = track_count(properties, "num_audio_tracks").unwrap_or(1);
+
+        let num_data_tracks = track_count(properties, "num_data_tracks").unwrap_or(0);
 
         // Create efpmux
         let mux_id = format!("{}:efpmux", instance_id);
@@ -209,22 +230,85 @@ impl BlockBuilder for EfpSrtOutputBuilder {
         if has_auto_reconnect {
             info!(
                 "SRT sink configured: uri={}, latency={}ms, wait={}, auto-reconnect={}, sync={}, qos=true",
-                srt_uri, latency, wait_for_connection, auto_reconnect, sync
+                redact_srt_uri(&srt_uri), latency, wait_for_connection, auto_reconnect, sync
             );
         } else {
             info!(
                 "SRT sink configured: uri={}, latency={}ms, wait={}, sync={}, qos=true (auto-reconnect not available)",
-                srt_uri, latency, wait_for_connection, sync
+                redact_srt_uri(&srt_uri), latency, wait_for_connection, sync
             );
         }
 
-        let mut internal_links = vec![];
-        let mux_weak = mux.downgrade();
-        let mut elements = vec![(mux_id.clone(), mux), (sink_id.clone(), srtsink)];
+        // Embedded-data inputs. Unlike video and audio these need no codec
+        // detection, so the embed pad is requested up front instead of from a
+        // caps probe. Addressing is caps-driven: efpmux takes `stream-id` and
+        // `data-type` from the caps on this pad, so the caller sends
+        // application/x-efp-embedded caps carrying both. Embedded data is
+        // prepended to the next frame of the media stream with the same
+        // `stream-id`, so data addressed to a stream that carries no media
+        // never leaves the muxer.
+        let mut data_elements = Vec::new();
+        let mut data_links = Vec::new();
+        for i in 0..num_data_tracks {
+            let data_input_id = format!("{}:data_input_{}", instance_id, i);
+            let data_input = gst::ElementFactory::make("identity")
+                .name(&data_input_id)
+                .build()
+                .map_err(|e| {
+                    BlockBuildError::ElementCreation(format!("data identity {}: {}", i, e))
+                })?;
 
-        // Create video input chains with dynamic parser insertion
-        if num_video_tracks > 0 {
-            let video_input_id = format!("{}:video_input", instance_id);
+            let pad_template = mux.pad_template("embed_%u").ok_or_else(|| {
+                BlockBuildError::ElementCreation(
+                    "efpmux has no embed_%u pad template (requires gst-plugin-efp >= 0.3.0)"
+                        .to_string(),
+                )
+            })?;
+
+            // Name the pad explicitly: efpmux's default name is derived from the
+            // caps stream-id, which is still 0 at request time, so every track
+            // would ask for embed_0 and the second request would fail.
+            let embed_pad = mux
+                .request_pad(&pad_template, Some(&format!("embed_{}", i)), None)
+                .ok_or_else(|| {
+                    BlockBuildError::ElementCreation(format!(
+                        "failed to request embed pad {} from efpmux",
+                        i
+                    ))
+                })?;
+
+            // Report the link instead of making it here. `gst_bin_add` drops any
+            // link whose peer is outside the bin, and the pipeline builder adds
+            // every element this returns before it links anything, so a link
+            // made now is silently gone by the time data flows. The video and
+            // audio chains do not hit this because they link from caps probes,
+            // by which time everything is already in the pipeline.
+            data_links.push((
+                ElementPadRef::pad(&data_input_id, "src"),
+                ElementPadRef::pad(&mux_id, embed_pad.name().as_str()),
+            ));
+
+            info!(
+                "EFP data input {}: will link to efpmux ({})",
+                i,
+                embed_pad.name()
+            );
+
+            data_elements.push((data_input_id, data_input));
+        }
+
+        let mut internal_links = data_links;
+        let mux_weak = mux.downgrade();
+        let mut elements = vec![(mux_id.clone(), mux), (sink_id.clone(), srtsink.clone())];
+        elements.extend(data_elements);
+
+        // Create one video input chain per track, with dynamic parser insertion.
+        // The element names must match `get_external_pads`: a flow link to a
+        // video pad resolves to the element named there, and one that names a
+        // missing element waits in the pending links forever, with no error.
+        for i in 0..num_video_tracks {
+            let suffix = video_track_suffix(num_video_tracks, i);
+            let video_input_id = format!("{}:video_input{}", instance_id, suffix);
             let video_input = gst::ElementFactory::make("identity")
                 .name(&video_input_id)
                 .build()
@@ -235,175 +319,184 @@ impl BlockBuilder for EfpSrtOutputBuilder {
             let parser_inserted = Arc::new(AtomicBool::new(false));
 
             if let Some(src_pad) = video_input.static_pad("src") {
-                src_pad.add_probe(
-                    gst::PadProbeType::EVENT_DOWNSTREAM,
-                    move |pad, info| {
-                        let event = match &info.data {
-                            Some(gst::PadProbeData::Event(event)) => event,
-                            _ => return gst::PadProbeReturn::Ok,
-                        };
+                src_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+                    let event = match &info.data {
+                        Some(gst::PadProbeData::Event(event)) => event,
+                        _ => return gst::PadProbeReturn::Ok,
+                    };
 
-                        if event.type_() != gst::EventType::Caps {
+                    if event.type_() != gst::EventType::Caps {
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    if parser_inserted.swap(true, Ordering::SeqCst) {
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    let caps = match event.view() {
+                        gst::EventView::Caps(caps_event) => caps_event.caps().to_owned(),
+                        _ => return gst::PadProbeReturn::Ok,
+                    };
+
+                    let structure = match caps.structure(0) {
+                        Some(s) => s,
+                        None => {
+                            error!("EFPSRT {}: No structure in video caps", instance_id_clone);
                             return gst::PadProbeReturn::Ok;
                         }
+                    };
 
-                        if parser_inserted.swap(true, Ordering::SeqCst) {
-                            return gst::PadProbeReturn::Ok;
-                        }
+                    let caps_name = structure.name().to_string();
+                    debug!(
+                        "EFPSRT {}: Video caps detected: {}",
+                        instance_id_clone, caps_name
+                    );
 
-                        let caps = match event.view() {
-                            gst::EventView::Caps(caps_event) => caps_event.caps().to_owned(),
-                            _ => return gst::PadProbeReturn::Ok,
-                        };
-
-                        let structure = match caps.structure(0) {
-                            Some(s) => s,
-                            None => {
-                                error!("EFPSRT {}: No structure in video caps", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let caps_name = structure.name().to_string();
-                        debug!(
-                            "EFPSRT {}: Video caps detected: {}",
-                            instance_id_clone, caps_name
-                        );
-
-                        let (parser_factory, parser_name) = if caps_name == "video/x-h264" {
-                            ("h264parse", "h264parse")
-                        } else if caps_name == "video/x-h265" {
-                            ("h265parse", "h265parse")
-                        } else {
-                            warn!(
-                                "EFPSRT {}: Unsupported video codec: {} (only H.264 and H.265 supported)",
-                                instance_id_clone, caps_name
+                    let (parser_factory, parser_name) = if caps_name == "video/x-h264" {
+                        ("h264parse", "h264parse")
+                    } else if caps_name == "video/x-h265" {
+                        ("h265parse", "h265parse")
+                    } else {
+                        if let Some(input) = pad.parent_element() {
+                            refuse_input(
+                                &input,
+                                &video_refusal(BLOCK_NAME, "H.264 or H.265", &caps_name),
                             );
-                            return gst::PadProbeReturn::Ok;
-                        };
+                        }
+                        return gst::PadProbeReturn::Ok;
+                    };
 
-                        let mux = match mux_weak_clone.upgrade() {
-                            Some(m) => m,
-                            None => {
-                                error!("EFPSRT {}: mux element no longer exists", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let pipeline = match mux.parent() {
-                            Some(p) => p,
-                            None => {
-                                error!("EFPSRT {}: mux has no parent", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let bin = match pipeline.downcast::<gst::Bin>() {
-                            Ok(b) => b,
-                            Err(_) => {
-                                error!("EFPSRT {}: parent is not a Bin", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let parser_element_name = format!("{}:video_parser", instance_id_clone);
-                        let parser = match gst::ElementFactory::make(parser_factory)
-                            .name(&parser_element_name)
-                            .property("config-interval", 1i32)
-                            .build()
-                        {
-                            Ok(p) => p,
-                            Err(e) => {
-                                error!(
-                                    "EFPSRT {}: Failed to create {}: {}",
-                                    instance_id_clone, parser_factory, e
-                                );
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        info!(
-                            "EFPSRT {}: Inserting {} with config-interval=1 for video stream",
-                            instance_id_clone, parser_name
-                        );
-
-                        if let Err(e) = bin.add(&parser) {
-                            error!("EFPSRT {}: Failed to add parser to bin: {}", instance_id_clone, e);
+                    let mux = match mux_weak_clone.upgrade() {
+                        Some(m) => m,
+                        None => {
+                            error!("EFPSRT {}: mux element no longer exists", instance_id_clone);
                             return gst::PadProbeReturn::Ok;
                         }
+                    };
 
-                        if let Err(e) = parser.sync_state_with_parent() {
-                            error!("EFPSRT {}: Failed to sync parser state: {}", instance_id_clone, e);
+                    let pipeline = match mux.parent() {
+                        Some(p) => p,
+                        None => {
+                            error!("EFPSRT {}: mux has no parent", instance_id_clone);
                             return gst::PadProbeReturn::Ok;
                         }
+                    };
 
-                        let parser_sink = match parser.static_pad("sink") {
-                            Some(p) => p,
-                            None => {
-                                error!("EFPSRT {}: Parser has no sink pad", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
+                    let bin = match pipeline.downcast::<gst::Bin>() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            error!("EFPSRT {}: parent is not a Bin", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
 
-                        let parser_src = match parser.static_pad("src") {
-                            Some(p) => p,
-                            None => {
-                                error!("EFPSRT {}: Parser has no src pad", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        // Request a sink pad from efpmux
-                        let pad_template = match mux.pad_template("sink_%u") {
-                            Some(t) => t,
-                            None => {
-                                error!(
-                                    "EFPSRT {}: efpmux has no sink_%u pad template",
-                                    instance_id_clone
-                                );
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let mux_sink = match mux.request_pad(&pad_template, None, None) {
-                            Some(p) => p,
-                            None => {
-                                error!(
-                                    "EFPSRT {}: Failed to request pad from efpmux",
-                                    instance_id_clone
-                                );
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        if let Err(e) = pad.link(&parser_sink) {
+                    let parser_element_name =
+                        format!("{}:video_parser{}", instance_id_clone, suffix);
+                    let parser = match gst::ElementFactory::make(parser_factory)
+                        .name(&parser_element_name)
+                        .property("config-interval", 1i32)
+                        .build()
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
                             error!(
-                                "EFPSRT {}: Failed to link identity to parser: {:?}",
-                                instance_id_clone, e
+                                "EFPSRT {}: Failed to create {}: {}",
+                                instance_id_clone, parser_factory, e
                             );
                             return gst::PadProbeReturn::Ok;
                         }
+                    };
 
-                        if let Err(e) = parser_src.link(&mux_sink) {
-                            error!(
-                                "EFPSRT {}: Failed to link parser to mux: {:?}",
-                                instance_id_clone, e
-                            );
-                            return gst::PadProbeReturn::Ok;
-                        }
+                    info!(
+                        "EFPSRT {}: Inserting {} with config-interval=1 for video stream",
+                        instance_id_clone, parser_name
+                    );
 
-                        info!(
-                            "EFPSRT {}: Video chain linked: identity -> {} -> efpmux ({})",
-                            instance_id_clone, parser_name, mux_sink.name()
+                    if let Err(e) = bin.add(&parser) {
+                        error!(
+                            "EFPSRT {}: Failed to add parser to bin: {}",
+                            instance_id_clone, e
                         );
+                        return gst::PadProbeReturn::Ok;
+                    }
 
-                        gst::PadProbeReturn::Ok
-                    },
-                );
+                    if let Err(e) = parser.sync_state_with_parent() {
+                        error!(
+                            "EFPSRT {}: Failed to sync parser state: {}",
+                            instance_id_clone, e
+                        );
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    let parser_sink = match parser.static_pad("sink") {
+                        Some(p) => p,
+                        None => {
+                            error!("EFPSRT {}: Parser has no sink pad", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    let parser_src = match parser.static_pad("src") {
+                        Some(p) => p,
+                        None => {
+                            error!("EFPSRT {}: Parser has no src pad", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    // Request a sink pad from efpmux
+                    let pad_template = match mux.pad_template("sink_%u") {
+                        Some(t) => t,
+                        None => {
+                            error!(
+                                "EFPSRT {}: efpmux has no sink_%u pad template",
+                                instance_id_clone
+                            );
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    let mux_sink = match mux.request_pad(&pad_template, None, None) {
+                        Some(p) => p,
+                        None => {
+                            error!(
+                                "EFPSRT {}: Failed to request pad from efpmux",
+                                instance_id_clone
+                            );
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    if let Err(e) = pad.link(&parser_sink) {
+                        error!(
+                            "EFPSRT {}: Failed to link identity to parser: {:?}",
+                            instance_id_clone, e
+                        );
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    if let Err(e) = parser_src.link(&mux_sink) {
+                        error!(
+                            "EFPSRT {}: Failed to link parser to mux: {:?}",
+                            instance_id_clone, e
+                        );
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    info!(
+                        "EFPSRT {}: Video chain linked: identity -> {} -> efpmux ({})",
+                        instance_id_clone,
+                        parser_name,
+                        mux_sink.name()
+                    );
+
+                    gst::PadProbeReturn::Ok
+                });
             }
 
             info!(
-                "Video input: dynamic parser insertion enabled (H.264/H.265 with config-interval=1)"
+                "Video input {}: dynamic parser insertion enabled (H.264/H.265 with config-interval=1)",
+                i
             );
 
             elements.push((video_input_id, video_input));
@@ -542,15 +635,19 @@ impl BlockBuilder for EfpSrtOutputBuilder {
             elements.push((audio_input_id, audio_input));
         }
 
-        // Link mux to sink
-        internal_links.push((
-            ElementPadRef::pad(&mux_id, "src"),
-            ElementPadRef::pad(&sink_id, "sink"),
-        ));
+        // Link mux to sink; a caller gets a leaky queue in between (#1259).
+        super::srt_sink::link_mux_to_srtsink(
+            instance_id,
+            &mux_id,
+            &sink_id,
+            &srtsink,
+            &mut elements,
+            &mut internal_links,
+        )?;
 
         info!(
-            "Created EFP/SRT block with {} video track(s) and {} audio chain(s)",
-            num_video_tracks, num_audio_tracks
+            "Created EFP/SRT block with {} video track(s), {} audio chain(s) and {} data track(s)",
+            num_video_tracks, num_audio_tracks, num_data_tracks
         );
 
         Ok(BlockBuildResult {
@@ -747,8 +844,8 @@ pub fn get_blocks() -> Vec<BlockDefinition> {
 /// Get EFP/SRT Output block definition (metadata only).
 fn efpsrt_output_definition() -> BlockDefinition {
     BlockDefinition {
-        id: "builtin.efpsrt_output".to_string(),
-        name: "EFP/SRT Output".to_string(),
+        id: BLOCK_DEFINITION_ID.to_string(),
+        name: BLOCK_NAME.to_string(),
         description: "Muxes multiple audio/video streams using EFP (Elastic Frame Protocol) and outputs via SRT. Supports H.264, H.265 video and Opus audio natively. Auto-encodes raw audio to Opus. Other formats are transported as private data.".to_string(),
         category: "Outputs".to_string(),
         exposed_properties: vec![
@@ -765,6 +862,7 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "num_audio_tracks".to_string(),
@@ -779,11 +877,27 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: "num_data_tracks".to_string(),
+                label: "Number of Data Tracks".to_string(),
+                description: "Number of EFP embedded-data input tracks (default: 0). Each track maps to an efpmux 'embed_%u' pad. The connected source must send 'application/x-efp-embedded' caps carrying both 'data-type' and 'stream-id'; caps missing either are rejected. Data rides out on the next frame of the media stream with the matching stream-id, and data addressed to a stream that carries no media is dropped. Media stream-ids are allocated from 1 in pad order, so the video track is 1 and audio tracks follow.".to_string(),
+                property_type: PropertyType::UInt,
+                default_value: Some(PropertyValue::UInt(0)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "num_data_tracks".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "srt_uri".to_string(),
                 label: "SRT URI".to_string(),
-                description: "SRT URI (e.g., 'srt://127.0.0.1:5000?mode=caller' or 'srt://:5000?mode=listener')".to_string(),
+                description: "SRT URI, e.g. 'srt://127.0.0.1:5000?mode=caller', 'srt://:5000?mode=listener', or 'srt+relay://<id>' to send via the SRT relay".to_string(),
                 property_type: PropertyType::String,
                 default_value: Some(PropertyValue::String(DEFAULT_SRT_OUTPUT_URI.to_string())),
                 mapping: PropertyMapping {
@@ -793,6 +907,7 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "latency".to_string(),
@@ -807,11 +922,12 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "wait_for_connection".to_string(),
                 label: "Wait For Connection".to_string(),
-                description: "Block the stream until a peer connects (default: false). Same default across all SRT input/output blocks.".to_string(),
+                description: "Listener mode: block the stream until a peer connects (default: false). A caller always waits.".to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(DEFAULT_SRT_WAIT_FOR_CONNECTION)),
                 mapping: PropertyMapping {
@@ -821,6 +937,7 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "auto_reconnect".to_string(),
@@ -835,6 +952,7 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "sync".to_string(),
@@ -849,6 +967,7 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "mtu".to_string(),
@@ -863,6 +982,7 @@ fn efpsrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {

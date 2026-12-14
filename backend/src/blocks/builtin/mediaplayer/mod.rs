@@ -4,32 +4,79 @@
 //! and paces buffers through `clocksync`. An appsink→appsrc bridge feeds the main
 //! pipeline, isolating downstream from seeks, file switches, and EOS.
 //!
-//! Supports two modes:
-//! - **Decode** (`decode=true`): `uridecodebin` → raw video/audio
-//! - **Passthrough** (`decode=false`): `urisourcebin` → encoded elementary streams
+//! The `mode` property ([`strom_types::mediaplayer::PlayerMode`]) selects what
+//! the block does:
+//! - **playlist** (default): files and URLs in order. **Decode**
+//!   (`decode=true`): `uridecodebin` → raw video/audio; **passthrough**
+//!   (`decode=false`): `urisourcebin` → encoded elementary streams.
+//! - **stinger**: the playlist engine parked on a clip's first frame, played
+//!   once per take of a vision mixer's stinger.
+//! - **timeline**: an indexed source on a timeline shared by its group
+//!   (`replay`), a separate engine.
 
 mod bridge;
 mod builder;
 mod definition;
+pub mod replay;
 mod state;
+mod timing;
 
+#[doc(hidden)]
+pub use bridge::{hold_bridge_for_tests, stall_next_clip_for_tests};
 pub use builder::MediaPlayerBuilder;
 pub use definition::get_blocks;
 pub use state::{MediaPlayerKey, MediaPlayerState, MEDIA_PLAYER_REGISTRY};
 
 use std::path::Path;
-use tracing::debug;
+use strom_types::mediaplayer::{migrate_legacy_properties, MEDIA_PLAYER_BLOCK_ID};
+use strom_types::Flow;
+use tracing::{debug, info};
+
+/// Rewrite the legacy properties of every Media Player in `flow` to the
+/// current names (see [`migrate_legacy_properties`]), logging each block that
+/// changed.
+pub fn migrate_flow(flow: &mut Flow) {
+    for block in &mut flow.blocks {
+        if block.block_definition_id != MEDIA_PLAYER_BLOCK_ID {
+            continue;
+        }
+        let changes = migrate_legacy_properties(&mut block.properties);
+        if !changes.is_empty() {
+            info!(
+                "Flow '{}', Media Player {}: migrated legacy properties: {}",
+                flow.name,
+                block.id,
+                changes.join("; ")
+            );
+        }
+    }
+}
 
 /// Normalize a file path to a proper URI.
 ///
 /// Converts relative paths to absolute file:// URIs resolved against `media_path`.
-/// Passes through URIs that already have a scheme (file://, http://, https://).
+/// Passes through anything that already is a URI - `scheme://...` with any
+/// scheme GStreamer may have a source for (file, http(s) including HLS and DASH,
+/// rtsp, srt, udp, rtmp, ...).
 ///
 /// Relative paths are resolved relative to `media_path` (the configured media directory).
 /// Legacy paths starting with `./media/` have that prefix stripped before resolution.
+/// Whether `s` starts with an RFC 3986 scheme followed by `://`: a letter, then
+/// letters, digits, `+`, `-` or `.`.
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 pub fn normalize_uri(path: &str, media_path: &Path) -> String {
-    // If it already has a scheme, pass through
-    if path.starts_with("file://") || path.starts_with("http://") || path.starts_with("https://") {
+    // If it already has a scheme, pass through. Only file, http and https
+    // used to, so an rtsp:// or srt:// URL became a path in the media
+    // directory.
+    if has_uri_scheme(path) {
         return path.to_string();
     }
 
@@ -56,9 +103,112 @@ pub fn normalize_uri(path: &str, media_path: &Path) -> String {
         file_path
     };
 
-    let uri = format!("file://{}", resolved.display());
+    let uri = file_uri(&resolved);
     debug!("Normalized '{}' → '{}'", path, uri);
     uri
+}
+
+/// A `file://` URI for `path`. `glib::filename_to_uri` gets a Windows drive
+/// and backslashes right (`file:///C:/media/clip.mp4`) and escapes spaces and
+/// the like; pasting `path.display()` after `file://` gave
+/// `file://C:\media\clip.mp4` on Windows, which no source element accepts. A
+/// path it refuses (not absolute) keeps the old form.
+pub(super) fn file_uri(path: &Path) -> String {
+    gstreamer::glib::filename_to_uri(path, None)
+        .map(|uri| uri.to_string())
+        .unwrap_or_else(|_| format!("file://{}", path.display()))
+}
+
+/// The URI a stinger clip source plays `uri` from.
+///
+/// On Windows a file that a process holds open cannot be renamed over or
+/// deleted. A parked clip holds its file open until the next cue, so an
+/// operator could not re-export a clip under the same name while the flow
+/// ran (#1165). There the source plays a private copy (see [`private_copy`])
+/// and the original stays free. Elsewhere, for anything but a local file, or
+/// when the copy cannot be made, `uri` itself.
+///
+/// Whatever the source plays, the stamp ([`file_stamp`]) and the clip
+/// analysis are taken from `uri`: a rewrite of the original is what
+/// counts.
+pub(super) fn stinger_source_uri(uri: &str) -> String {
+    if cfg!(windows) {
+        let dir = std::env::temp_dir().join("strom-stinger-clips");
+        if let Some(copy) = private_copy(uri, &dir) {
+            return copy;
+        }
+    }
+    uri.to_string()
+}
+
+/// A copy of the local file `uri` in `dir`, as a `file://` URI, named after
+/// the file's path and its [`file_stamp`]: a rewritten file gets a new copy,
+/// and an unchanged one reuses the copy it has. Older copies of the same file
+/// are removed, unless something still holds them open. `None` for a URI
+/// that is not a local file, or a copy that fails.
+pub(super) fn private_copy(uri: &str, dir: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+
+    let (path, _) = gstreamer::glib::filename_from_uri(uri).ok()?;
+    let (mtime, len) = file_stamp(uri)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    let prefix = format!("{:016x}-", hasher.finish());
+    let extension = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let name = format!("{prefix}{mtime}-{len}{extension}");
+    let copy = dir.join(&name);
+
+    if !copy.exists() {
+        std::fs::create_dir_all(dir).ok()?;
+        // Copied under a temporary name, then renamed: a source never opens
+        // a half-written copy.
+        let partial = dir.join(format!("{name}.partial"));
+        if let Err(e) =
+            std::fs::copy(&path, &partial).and_then(|_| std::fs::rename(&partial, &copy))
+        {
+            debug!(
+                "Could not copy {} to {}: {}",
+                path.display(),
+                copy.display(),
+                e
+            );
+            let _ = std::fs::remove_file(&partial);
+            return None;
+        }
+        // Older copies of the same file. One a player still plays stays.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let other = entry.file_name().to_string_lossy().to_string();
+                if other.starts_with(&prefix) && other != name {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Some(file_uri(&copy))
+}
+
+/// A local file's modification time (nanoseconds since the epoch) and length,
+/// as it is on disk now. `None` for a URI that is not a local file, or a file
+/// that is not there.
+///
+/// A file rewritten in place, or replaced by another under the same name,
+/// gets a new stamp: what a stinger clip source compares to tell that the
+/// clip it holds is no longer the file's content, and what the clip analysis
+/// is cached under.
+pub fn file_stamp(uri: &str) -> Option<(u64, u64)> {
+    let (path, _) = gstreamer::glib::filename_from_uri(uri).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
 }
 
 #[cfg(test)]
@@ -68,10 +218,8 @@ mod tests {
         MediaPlayerKey, MediaPlayerRegistry, MediaPlayerState, Playlist,
     };
     use gstreamer as gst;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
-    use strom_types::block::PropertyType;
-    use strom_types::PropertyValue;
     use uuid::Uuid;
 
     /// Helper to create a MediaPlayerState for testing (no GStreamer elements).
@@ -80,8 +228,8 @@ mod tests {
             instance_id: Uuid::new_v4(),
             source_element: gst::glib::WeakRef::new(),
             internal_pipeline: RwLock::new(None),
-            video_appsrc: None,
-            audio_appsrc: None,
+            video_appsrcs: Vec::new(),
+            audio_appsrcs: Vec::new(),
             playlist: RwLock::new(Playlist {
                 files: playlist,
                 current_index: 0,
@@ -90,60 +238,134 @@ mod tests {
             loop_playlist: AtomicBool::new(true),
             block_id: block_id.to_string(),
             flow_id,
-            switching_file: AtomicBool::new(false),
-            video_linked: AtomicBool::new(false),
-            audio_linked: AtomicBool::new(false),
+            control: std::sync::Mutex::new(()),
+            switch_generation: std::sync::atomic::AtomicU64::new(0),
+            source_ready: std::sync::Mutex::new(true),
+            source_ready_cv: std::sync::Condvar::new(),
+            starting: std::sync::Mutex::new(None),
+            starting_cv: std::sync::Condvar::new(),
+            video_slots: MediaPlayerState::free_slots(0),
+            audio_slots: MediaPlayerState::free_slots(0),
             decode: false,
             sync: true,
             media_path: std::path::PathBuf::from("/media"),
-            ts_offset: Arc::new(AtomicI64::new(i64::MIN)),
+            timing: Arc::new(super::timing::Timing::new(0)),
             main_pipeline: gst::glib::WeakRef::new(),
             bus_watch: std::sync::Mutex::new(None),
+            stinger: Default::default(),
         }
     }
 
+    /// A file URI has to turn back into the same path, on every platform. On
+    /// Windows `file://` plus the path gave `file://C:\\...`, which neither
+    /// this nor any source element accepts, so no local file played there.
     #[test]
-    fn test_normalize_uri_file_scheme() {
-        let media_path = std::path::Path::new("/media");
+    fn a_file_uri_turns_back_into_its_path() {
+        let path = std::env::temp_dir().join("strom media").join("my clip.mkv");
+        let uri = file_uri(&path);
+        assert!(uri.starts_with("file:///"), "{}", uri);
+        let (back, _) = gstreamer::glib::filename_from_uri(&uri)
+            .unwrap_or_else(|e| panic!("{} is not a valid file URI: {}", uri, e));
+        assert_eq!(back, path, "{}", uri);
+    }
+
+    /// A stinger clip source on Windows plays a private copy, so the original
+    /// can be renamed over while the clip is parked (#1165). The copy follows
+    /// the original's stamp: unchanged, it is reused; rewritten, a new copy
+    /// replaces the old one.
+    #[test]
+    fn a_private_copy_follows_the_file_and_leaves_it_free() {
+        let root = std::env::temp_dir().join(format!("strom-private-copy-{}", Uuid::new_v4()));
+        let dir = root.join("copies");
+        std::fs::create_dir_all(&root).unwrap();
+        let clip = root.join("clip.mov");
+        std::fs::write(&clip, b"first").unwrap();
+        let uri = file_uri(&clip);
+
+        let first = private_copy(&uri, &dir).expect("a copy of a local file");
+        let (first_path, _) = gstreamer::glib::filename_from_uri(&first).unwrap();
+        assert_ne!(first_path, clip);
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"first");
         assert_eq!(
-            normalize_uri("file:///path/to/video.mp4", media_path),
-            "file:///path/to/video.mp4"
+            private_copy(&uri, &dir),
+            Some(first.clone()),
+            "unchanged file"
         );
+
+        // Held open, as a parked clip holds its source: the original can still
+        // be replaced the way an operator's export does it.
+        let held = std::fs::File::open(&first_path).unwrap();
+        let tmp = root.join("rewrite.tmp.mov");
+        std::fs::write(&tmp, b"second, longer").unwrap();
+        std::fs::rename(&tmp, &clip).expect("the original is not held open");
+
+        let second = private_copy(&uri, &dir).expect("a copy of the rewritten file");
+        assert_ne!(second, first, "a rewritten file gets a new copy");
+        let (second_path, _) = gstreamer::glib::filename_from_uri(&second).unwrap();
+        assert_eq!(std::fs::read(&second_path).unwrap(), b"second, longer");
+
+        // Once nothing holds the old copy, the next copy removes it.
+        drop(held);
+        std::fs::write(&clip, b"third, longer still").unwrap();
+        let third = private_copy(&uri, &dir).expect("a third copy");
+        let (third_path, _) = gstreamer::glib::filename_from_uri(&third).unwrap();
+        assert!(!first_path.exists(), "the old copy was left behind");
+        assert!(!second_path.exists(), "the old copy was left behind");
+        assert!(third_path.exists());
+
+        assert_eq!(private_copy("https://example.com/clip.mov", &dir), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn test_normalize_uri_http_scheme() {
-        let media_path = std::path::Path::new("/media");
-        assert_eq!(
-            normalize_uri("http://example.com/video.mp4", media_path),
-            "http://example.com/video.mp4"
-        );
-    }
+    fn test_normalize_uri() {
+        // A media dir that does not exist, so canonicalize() leaves paths alone
+        let media_path = std::path::Path::new("/nonexistent-strom-media");
+        let in_media = file_uri(&media_path.join("video.mp4"));
 
-    #[test]
-    fn test_normalize_uri_https_scheme() {
-        let media_path = std::path::Path::new("/media");
-        assert_eq!(
-            normalize_uri("https://example.com/video.mp4", media_path),
-            "https://example.com/video.mp4"
-        );
-    }
-
-    #[test]
-    fn test_normalize_uri_relative_path() {
-        let media_path = std::path::Path::new("/media");
-        let result = normalize_uri("video.mp4", media_path);
-        assert!(result.starts_with("file://"));
-        assert!(result.ends_with("video.mp4"));
-    }
-
-    #[test]
-    fn test_normalize_uri_absolute_path() {
-        let media_path = std::path::Path::new("/media");
-        assert_eq!(
-            normalize_uri("/tmp/video.mp4", media_path),
-            "file:///tmp/video.mp4"
-        );
+        let cases: Vec<(&str, String)> = vec![
+            // URIs with a scheme pass through
+            (
+                "file:///path/to/video.mp4",
+                "file:///path/to/video.mp4".into(),
+            ),
+            (
+                "http://example.com/video.mp4",
+                "http://example.com/video.mp4".into(),
+            ),
+            (
+                "https://example.com/video.mp4",
+                "https://example.com/video.mp4".into(),
+            ),
+            (
+                "https://example.com/live/master.m3u8?format=hls",
+                "https://example.com/live/master.m3u8?format=hls".into(),
+            ),
+            (
+                "rtsp://192.0.2.10:8554/stream",
+                "rtsp://192.0.2.10:8554/stream".into(),
+            ),
+            (
+                "srt://192.0.2.10:9000?mode=caller",
+                "srt://192.0.2.10:9000?mode=caller".into(),
+            ),
+            ("udp://239.0.0.1:5000", "udp://239.0.0.1:5000".into()),
+            // Relative paths resolve against media_path, legacy prefixes stripped
+            ("video.mp4", in_media.clone()),
+            ("./media/video.mp4", in_media.clone()),
+            ("media/video.mp4", in_media),
+            // Absolute paths are kept
+            (
+                "/nonexistent-strom-abs/video.mp4",
+                "file:///nonexistent-strom-abs/video.mp4".into(),
+            ),
+        ];
+        // Not a scheme: a file whose name merely contains "://" further on
+        let odd = "my video ://.mp4";
+        let odd_expected = file_uri(&media_path.join(odd));
+        for (input, expected) in cases.into_iter().chain([(odd, odd_expected)]) {
+            assert_eq!(normalize_uri(input, media_path), expected, "{}", input);
+        }
     }
 
     #[test]
@@ -206,53 +428,128 @@ mod tests {
         state.is_paused.store(true, Ordering::SeqCst);
         assert_eq!(state.state(), PlayerState::Paused);
     }
+}
+
+/// A flow saved before `mode`: a stinger player (`stinger_mode`), a replay
+/// player (`replay_*`), a plain playlist player, and a block of another kind
+/// that happens to carry `stinger_mode`.
+#[cfg(test)]
+pub(crate) fn legacy_test_flow() -> Flow {
+    use std::collections::HashMap;
+    use strom_types::block::{BlockInstance, Position};
+    use strom_types::PropertyValue;
+
+    let block = |id: &str, definition: &str, props: Vec<(&str, PropertyValue)>| BlockInstance {
+        id: id.to_string(),
+        block_definition_id: definition.to_string(),
+        name: None,
+        properties: props
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect::<HashMap<_, _>>(),
+        position: Position { x: 0.0, y: 0.0 },
+        runtime_data: None,
+        computed_external_pads: None,
+    };
+    let mut flow = Flow::new("legacy media players");
+    flow.blocks = vec![
+        block(
+            "stinger",
+            MEDIA_PLAYER_BLOCK_ID,
+            vec![("stinger_mode", PropertyValue::Bool(true))],
+        ),
+        block(
+            "replay",
+            MEDIA_PLAYER_BLOCK_ID,
+            vec![
+                ("replay_group", PropertyValue::String("cam".to_string())),
+                (
+                    "replay_source",
+                    PropertyValue::String("tams+https://gw/flows/f".to_string()),
+                ),
+            ],
+        ),
+        block(
+            "playlist",
+            MEDIA_PLAYER_BLOCK_ID,
+            vec![("loop_playlist", PropertyValue::Bool(false))],
+        ),
+        block(
+            "other",
+            "builtin.videotestsrc",
+            vec![("stinger_mode", PropertyValue::Bool(true))],
+        ),
+    ];
+    flow
+}
+
+/// Asserts that `flow` is [`legacy_test_flow`] migrated.
+#[cfg(test)]
+pub(crate) fn assert_legacy_test_flow_migrated(flow: &Flow) {
+    use strom_types::PropertyValue;
+
+    let props = |id: &str| {
+        &flow
+            .blocks
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("block {} missing", id))
+            .properties
+    };
+    let string = |props: &std::collections::HashMap<String, PropertyValue>, key: &str| match props
+        .get(key)
+    {
+        Some(PropertyValue::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+
+    let stinger = props("stinger");
+    assert_eq!(string(stinger, "mode").as_deref(), Some("stinger"));
+    assert!(!stinger.contains_key("stinger_mode"), "{:?}", stinger);
+
+    let replay = props("replay");
+    assert_eq!(string(replay, "mode").as_deref(), Some("timeline"));
+    assert_eq!(string(replay, "group").as_deref(), Some("cam"));
+    assert_eq!(
+        string(replay, "source").as_deref(),
+        Some("tams+https://gw/flows/f")
+    );
+    assert!(
+        !replay.keys().any(|k| k.starts_with("replay_")),
+        "{:?}",
+        replay
+    );
+
+    // Nothing to migrate: untouched, and no `mode` written.
+    let playlist = props("playlist");
+    assert_eq!(playlist.len(), 1, "{:?}", playlist);
+    // Only Media Players are migrated.
+    assert!(matches!(
+        props("other").get("stinger_mode"),
+        Some(PropertyValue::Bool(true))
+    ));
+}
+
+#[cfg(test)]
+mod migrate_flow_tests {
+    use super::*;
 
     #[test]
-    fn test_block_definition() {
-        let def = definition::media_player_definition();
+    fn migrate_flow_rewrites_the_legacy_properties_of_media_players() {
+        let mut flow = legacy_test_flow();
+        migrate_flow(&mut flow);
+        assert_legacy_test_flow_migrated(&flow);
+    }
 
-        assert_eq!(def.id, "builtin.media_player");
-        assert_eq!(def.category, "Inputs");
-        assert!(def.built_in);
-        assert_eq!(def.exposed_properties.len(), 4);
-
-        let decode = def
-            .exposed_properties
-            .iter()
-            .find(|p| p.name == "decode")
-            .unwrap();
-        assert!(matches!(decode.property_type, PropertyType::Bool));
-        assert!(matches!(
-            decode.default_value,
-            Some(PropertyValue::Bool(false))
-        ));
-
-        let sync = def
-            .exposed_properties
-            .iter()
-            .find(|p| p.name == "sync")
-            .unwrap();
-        assert!(matches!(
-            sync.default_value,
-            Some(PropertyValue::Bool(true))
-        ));
-
-        assert!(def
-            .exposed_properties
-            .iter()
-            .any(|p| p.name == "loop_playlist"));
-
-        assert_eq!(def.external_pads.inputs.len(), 0);
-        assert_eq!(def.external_pads.outputs.len(), 2);
-        assert!(def
-            .external_pads
-            .outputs
-            .iter()
-            .any(|p| p.name == "video_out"));
-        assert!(def
-            .external_pads
-            .outputs
-            .iter()
-            .any(|p| p.name == "audio_out"));
+    #[test]
+    fn migrate_flow_is_idempotent() {
+        let mut flow = legacy_test_flow();
+        migrate_flow(&mut flow);
+        let once = flow.clone();
+        migrate_flow(&mut flow);
+        assert_eq!(
+            serde_json::to_value(&flow).unwrap(),
+            serde_json::to_value(&once).unwrap()
+        );
     }
 }

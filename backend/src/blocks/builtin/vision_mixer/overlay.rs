@@ -2,47 +2,67 @@
 //!
 //! The overlay is rendered to a BGRA buffer and pushed via appsrc into the
 //! multiview compositor as a separate input pad. The compositor composites it
-//! in GPU/software as a texture at high zorder. Buffers are pushed at the
-//! multiview framerate to keep the compositor fed; re-rendering only happens
-//! when state changes (PGM/PVW switches, clock tick). Non-dirty frames
-//! re-push the last pixel data in a zero-copy buffer (Arc refcount bump).
+//! in GPU/software as a texture at high zorder. The renderer ticks at the
+//! multiview framerate to keep the compositor fed; a frame is only rendered
+//! and pushed when state changes (PGM/PVW switches, clock tick). A tick with
+//! no change sends a GAP event instead, which tells the compositor to keep
+//! the frame it already has: nothing is re-uploaded to the GPU.
 
 use super::layout::OverlayLayout;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 use strom_types::vision_mixer::{self, Zone, TIMEZONE_REFRESH_SECS};
+use strom_types::FlowId;
 use tracing::{debug, warn};
 
-/// Global registry of vision mixer overlay states, keyed by block instance ID.
+/// Shortest time between two overlay redraws caused only by VU meters or the
+/// clock (4 fps). Each redraw renders and uploads the full multiview canvas;
+/// meter changes inside this window are drawn together on the next allowed
+/// tick. Source and tally changes (PGM, PVW, FTB, PiP) are not capped.
+const OVERLAY_MIN_REDRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A per-block overlay registry, keyed by flow and then by block instance ID.
+/// Block IDs are only unique within a flow: two running flows may both have a
+/// mixer called `mixer`, and each must find its own. Keying by flow first also
+/// lets [`unregister_flow`] drop a flow's registrations in one step.
+type OverlayRegistry<T> = Mutex<HashMap<FlowId, HashMap<String, T>>>;
+
+/// Global registry of vision mixer overlay states.
 /// Used by the API layer to access overlay state for preview/PGM updates.
-fn overlay_states() -> &'static Mutex<HashMap<String, Arc<VisionMixerOverlayState>>> {
-    static INSTANCE: OnceLock<Mutex<HashMap<String, Arc<VisionMixerOverlayState>>>> =
-        OnceLock::new();
+fn overlay_states() -> &'static OverlayRegistry<Arc<VisionMixerOverlayState>> {
+    static INSTANCE: OnceLock<OverlayRegistry<Arc<VisionMixerOverlayState>>> = OnceLock::new();
     INSTANCE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Register an overlay state for a block instance.
-pub fn register_overlay_state(block_id: &str, state: Arc<VisionMixerOverlayState>) {
+pub fn register_overlay_state(
+    flow_id: FlowId,
+    block_id: &str,
+    state: Arc<VisionMixerOverlayState>,
+) {
     if let Ok(mut map) = overlay_states().lock() {
-        map.insert(block_id.to_string(), state);
+        map.entry(flow_id)
+            .or_default()
+            .insert(block_id.to_string(), state);
     }
 }
 
 /// Get the overlay state for a block instance (if registered).
-pub fn get_overlay_state(block_id: &str) -> Option<Arc<VisionMixerOverlayState>> {
-    overlay_states().lock().ok()?.get(block_id).cloned()
-}
-
-/// Unregister the overlay state for a block instance (call on flow stop).
-pub fn unregister_overlay_state(block_id: &str) {
-    if let Ok(mut map) = overlay_states().lock() {
-        map.remove(block_id);
-    }
+pub fn get_overlay_state(flow_id: &FlowId, block_id: &str) -> Option<Arc<VisionMixerOverlayState>> {
+    Some(
+        overlay_states()
+            .lock()
+            .ok()?
+            .get(flow_id)?
+            .get(block_id)?
+            .clone(),
+    )
 }
 
 /// Shared state read by the cairooverlay draw callback.
@@ -80,6 +100,9 @@ pub struct VisionMixerOverlayState {
     pub num_inputs: usize,
     /// Whether Fade to Black is active.
     pub ftb_active: AtomicBool,
+    /// An input changed size while a take or FTB was animating the layout,
+    /// so the layout still has to be re-fitted once the animation is over.
+    pub layout_refit_pending: AtomicBool,
     /// Multiview overlay alpha (0.0–1.0), stored as f64 bits.
     overlay_alpha: AtomicU64,
     /// DSK enabled states (one per DSK input, max 4).
@@ -99,8 +122,12 @@ pub struct VisionMixerOverlayState {
     /// normalized units like zone-border width (set at build, immutable).
     pub pgm_w: u32,
     pub pgm_h: u32,
-    /// Input labels (set at build time, read-only after).
-    pub labels: Vec<String>,
+    /// Input labels. Set at build time and changed live through the
+    /// `input_N_label` block properties.
+    labels: std::sync::Mutex<Vec<String>>,
+    /// Bumped on every label change so the renderer can dirty-check labels
+    /// without comparing strings.
+    labels_generation: AtomicU64,
     /// Monotonic instant captured at construction for wall-clock derivation.
     instant_base: Instant,
     /// UTC seconds at `instant_base` (no timezone offset applied).
@@ -121,6 +148,10 @@ pub struct VisionMixerOverlayState {
     pub pgm_peak: AtomicU8,
     /// Quantized decay (0..255) for the PGM audio input; max of L/R.
     pub pgm_decay: AtomicU8,
+    /// Milliseconds after `instant_base` at which each input last delivered a
+    /// buffer to the dist compositor, or [`NO_MEDIA`] when it never has.
+    /// Written from a BUFFER pad probe, so it stays one relaxed store.
+    input_last_buffer_ms: Vec<AtomicU64>,
 }
 
 /// Initial PiP runtime state passed to [`VisionMixerOverlayState::new`].
@@ -144,6 +175,10 @@ pub const NO_PIP: u64 = u64::MAX;
 /// Sentinel for "no input source on this bus" in [`VisionMixerOverlayState::pgm_input`]
 /// / `pvw_input` (e.g. when the bus shows a PiP composition instead).
 pub const NO_SOURCE: u64 = u64::MAX;
+
+/// Sentinel for "this input has never delivered a buffer" in
+/// [`VisionMixerOverlayState::input_media_age_ms`].
+const NO_MEDIA: u64 = u64::MAX;
 
 impl VisionMixerOverlayState {
     #[allow(clippy::too_many_arguments)]
@@ -197,6 +232,7 @@ impl VisionMixerOverlayState {
             num_pips: pip.num_pips,
             num_inputs,
             ftb_active: AtomicBool::new(false),
+            layout_refit_pending: AtomicBool::new(false),
             overlay_alpha: AtomicU64::new(1.0f64.to_bits()),
             dsk_enabled: (0..num_dsk_inputs)
                 .map(|_| AtomicBool::new(false))
@@ -209,7 +245,8 @@ impl VisionMixerOverlayState {
             layout,
             pgm_w,
             pgm_h,
-            labels,
+            labels: std::sync::Mutex::new(labels),
+            labels_generation: AtomicU64::new(0),
             instant_base: now_instant,
             base_utc_secs: utc_secs,
             tz_offset_secs: AtomicI64::new(offset_secs),
@@ -221,7 +258,32 @@ impl VisionMixerOverlayState {
             input_decay: (0..num_inputs).map(|_| AtomicU8::new(0)).collect(),
             pgm_peak: AtomicU8::new(0),
             pgm_decay: AtomicU8::new(0),
+            input_last_buffer_ms: (0..num_inputs).map(|_| AtomicU64::new(NO_MEDIA)).collect(),
         }
+    }
+
+    /// Stamp input `i` as having just delivered a buffer.
+    ///
+    /// Called from a BUFFER pad probe — the hottest path in the pipeline — so
+    /// it does no more than read the monotonic clock and store one atomic.
+    pub fn note_input_buffer(&self, i: usize) {
+        if let Some(slot) = self.input_last_buffer_ms.get(i) {
+            let ms = self.instant_base.elapsed().as_millis() as u64;
+            slot.store(ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Milliseconds since input `i` last delivered a buffer to the mixer.
+    ///
+    /// `None` means it has never delivered one. A value that keeps growing is
+    /// a frozen input: the compositor repeats its last frame indefinitely, so
+    /// the picture alone cannot distinguish that from a motionless source.
+    pub fn input_media_age_ms(&self, i: usize) -> Option<u64> {
+        let last = self.input_last_buffer_ms.get(i)?.load(Ordering::Relaxed);
+        if last == NO_MEDIA {
+            return None;
+        }
+        Some((self.instant_base.elapsed().as_millis() as u64).saturating_sub(last))
     }
 
     /// Returns the PiP index currently displayed on PGM, or `None` if PGM
@@ -433,6 +495,26 @@ impl VisionMixerOverlayState {
     pub fn set_pvw_input(&self, input: Option<usize>) {
         let v = input.map(|i| i as u64).unwrap_or(NO_SOURCE);
         self.pvw_input.store(v, Ordering::Relaxed);
+    }
+
+    /// Current input labels, one per input.
+    pub fn labels(&self) -> Vec<String> {
+        self.labels.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// Change the label of one input. Returns `false` if `input` is out of range.
+    pub fn set_label(&self, input: usize, label: String) -> bool {
+        let Ok(mut labels) = self.labels.lock() else {
+            return false;
+        };
+        let Some(slot) = labels.get_mut(input) else {
+            return false;
+        };
+        if *slot != label {
+            *slot = label;
+            self.labels_generation.fetch_add(1, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Get the multiview overlay alpha (0.0–1.0).
@@ -769,9 +851,10 @@ fn draw_label_centered(
 
 /// Renders the multiview overlay to BGRA buffers and pushes them via appsrc.
 ///
-/// Pushes at the multiview framerate so the compositor always has a current
-/// buffer on the overlay pad. Only re-renders when state actually changes;
-/// otherwise re-pushes the last pixel data in a new zero-copy buffer.
+/// Ticks at the multiview framerate so the compositor always has data queued
+/// on the overlay pad. Only re-renders and pushes a frame when state actually
+/// changes; otherwise sends a GAP event so the compositor keeps the frame it
+/// has (see [`Self::keep_last_frame`]).
 pub struct OverlayRenderer {
     pub appsrc: gst_app::AppSrc,
     caps: gst::Caps,
@@ -779,9 +862,27 @@ pub struct OverlayRenderer {
     width: i32,
     height: i32,
     surface: Option<cairo::ImageSurface>,
-    /// Last rendered pixel data, shared via Arc so repush can wrap it in a
-    /// new GstBuffer without copying the pixel bytes (only Arc refcount bump).
-    last_overlay_data: Option<Arc<[u8]>>,
+    /// Whether a frame has been pushed, so the compositor has one to keep.
+    has_frame: bool,
+    /// One multiview frame: the duration of each keep-last-frame GAP.
+    frame_duration: gst::ClockTime,
+    /// GAP events sent that have not reached the multiview mixer yet, to cap
+    /// the number queued on the way (see [`Self::keep_last_frame`] and
+    /// [`Self::track_mixer_pad`]).
+    gaps_queued: Arc<AtomicU64>,
+    /// Render and push a frame on the next tick even if nothing changed: the
+    /// stream was flushed or restarted, or the appsrc stopped, so the mixer
+    /// may no longer hold the last frame.
+    force_dirty: Arc<AtomicBool>,
+    /// When the overlay was last rendered and pushed, for
+    /// [`OVERLAY_MIN_REDRAW_INTERVAL`].
+    last_redraw: Option<Instant>,
+    /// The multiview mixer, for the output time new overlay data is stamped
+    /// with (see [`Self::next_output_time`]). Weak: the renderer outlives
+    /// nothing it should keep alive.
+    mixer: Option<gst::glib::WeakRef<gst::Element>>,
+    /// The last stamp given out, so stamps never go backwards.
+    last_stamp: Option<gst::ClockTime>,
     last_pgm: u64,
     last_pvw: u64,
     last_ftb: bool,
@@ -799,6 +900,8 @@ pub struct OverlayRenderer {
     /// that affect which thumbnails get a via-PiP status ring but no other
     /// tracked atomic changed.
     last_pip_compose_hash: u64,
+    /// Label generation at the last render.
+    last_labels_generation: u64,
 }
 
 // SAFETY: OverlayRenderer is accessed via Mutex from the timer thread and API
@@ -814,6 +917,14 @@ impl OverlayRenderer {
         width: i32,
         height: i32,
     ) -> Self {
+        let frame_duration = caps
+            .structure(0)
+            .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
+            .filter(|f| f.numer() > 0 && f.denom() > 0)
+            .and_then(|f| gst::ClockTime::SECOND.mul_div_floor(f.denom() as u64, f.numer() as u64))
+            .unwrap_or(gst::ClockTime::from_nseconds(1_000_000_000 / 30));
+        let gaps_queued = Arc::new(AtomicU64::new(0));
+        let force_dirty = Arc::new(AtomicBool::new(false));
         Self {
             appsrc,
             caps,
@@ -821,7 +932,13 @@ impl OverlayRenderer {
             width,
             height,
             surface: None,
-            last_overlay_data: None,
+            has_frame: false,
+            frame_duration,
+            gaps_queued,
+            force_dirty,
+            last_redraw: None,
+            mixer: None,
+            last_stamp: None,
             last_pgm: u64::MAX,
             last_pvw: u64::MAX,
             last_ftb: false,
@@ -831,14 +948,54 @@ impl OverlayRenderer {
             last_pgm_pip: u64::MAX - 2,
             last_pvw_pip: u64::MAX - 2,
             last_pip_compose_hash: u64::MAX - 3,
+            last_labels_generation: u64::MAX,
         }
+    }
+
+    /// Count the overlay's GAP events where they reach the multiview mixer,
+    /// and notice a flush or new stream there. Call once the pipeline is
+    /// linked (element setup), before the timer starts.
+    ///
+    /// The probe sits on the mixer's overlay sink pad, the end of the
+    /// appsrc → queue → upload/convert chain, so GAPs waiting anywhere on
+    /// the way (the queue takes events without blocking) still count as
+    /// queued. An event probe: it fires per event, never per buffer, and
+    /// only touches atomics.
+    pub fn track_mixer_pad(&mut self) {
+        let Some(pad) = mixer_sink_pad_downstream_of(&self.appsrc) else {
+            warn!("Overlay: no multiview mixer found downstream of the appsrc; GAPs not tracked");
+            return;
+        };
+        self.mixer = pad.parent_element().map(|m| m.downgrade());
+        let gaps_queued = Arc::clone(&self.gaps_queued);
+        let force_dirty = Arc::clone(&self.force_dirty);
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                match ev.type_() {
+                    gst::EventType::Gap => {
+                        let _ =
+                            gaps_queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                Some(n.saturating_sub(1))
+                            });
+                    }
+                    // Everything queued on the way was dropped, and the mixer
+                    // may have lost the frame it held.
+                    gst::EventType::FlushStop | gst::EventType::StreamStart => {
+                        gaps_queued.store(0, Ordering::Relaxed);
+                        force_dirty.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
 
     /// Render overlay if state changed, then push to appsrc.
     ///
-    /// Always pushes a frame (re-pushing the last sample if nothing changed)
-    /// so the multiview compositor has a steady stream of overlay buffers and
-    /// does not stall waiting for the overlay pad.
+    /// Always sends something — the new frame, or a GAP that keeps the last
+    /// one — so the live multiview compositor has data on the overlay pad and
+    /// does not wait for it until its deadline every frame.
     pub fn render_if_dirty(&mut self) -> bool {
         let pgm_packed = self.state.pgm_input_packed();
         let pvw_packed = self.state.pvw_input_packed();
@@ -850,16 +1007,31 @@ impl OverlayRenderer {
         let show_vu = self.state.show_vu_meters();
         let meters_hash = if show_vu { hash_meters(&self.state) } else { 0 };
         let pip_compose_hash = hash_pip_compose(&self.state);
+        let labels_generation = self.state.labels_generation.load(Ordering::Relaxed);
+        let forced = self.force_dirty.swap(false, Ordering::Relaxed);
+        if forced {
+            // Flushed, restarted or stopped: the mixer's timeline may have
+            // started over, so the previous stamps are no floor any more.
+            self.last_stamp = None;
+        }
 
-        let dirty = self.last_pgm != pgm_packed
+        // Source and tally changes are drawn on the next tick.
+        let sources_changed = forced
+            || self.last_pgm != pgm_packed
             || self.last_pvw != pvw_packed
             || self.last_ftb != ftb
             || self.last_pgm_pip != pgm_pip_packed
             || self.last_pvw_pip != pvw_pip_packed
-            || self.last_clock_secs != clock_secs
             || self.last_show_vu != show_vu
-            || (show_vu && self.last_meters_hash != meters_hash)
-            || self.last_pip_compose_hash != pip_compose_hash;
+            || self.last_pip_compose_hash != pip_compose_hash
+            || self.last_labels_generation != labels_generation;
+        // Meter and clock changes are capped at OVERLAY_MIN_REDRAW_INTERVAL.
+        let meters_or_clock_changed =
+            self.last_clock_secs != clock_secs || (show_vu && self.last_meters_hash != meters_hash);
+        let too_soon = self
+            .last_redraw
+            .is_some_and(|t| t.elapsed() < OVERLAY_MIN_REDRAW_INTERVAL);
+        let dirty = sources_changed || (meters_or_clock_changed && !too_soon);
 
         if dirty {
             let pgm = (pgm_packed != NO_SOURCE).then_some(pgm_packed as usize);
@@ -877,7 +1049,11 @@ impl OverlayRenderer {
                 pushed
             );
 
+            if !pushed && forced {
+                self.force_dirty.store(true, Ordering::Relaxed);
+            }
             if pushed {
+                self.last_redraw = Some(Instant::now());
                 self.last_pgm = pgm_packed;
                 self.last_pvw = pvw_packed;
                 self.last_ftb = ftb;
@@ -887,11 +1063,12 @@ impl OverlayRenderer {
                 self.last_show_vu = show_vu;
                 self.last_meters_hash = meters_hash;
                 self.last_pip_compose_hash = pip_compose_hash;
+                self.last_labels_generation = labels_generation;
             }
             pushed
         } else {
-            // Not dirty — re-push the last sample to keep the compositor fed
-            self.repush_last_sample()
+            // Not dirty — keep the compositor fed without re-uploading.
+            self.keep_last_frame()
         }
     }
 
@@ -905,6 +1082,12 @@ impl OverlayRenderer {
         m: u32,
         s: u32,
     ) -> bool {
+        // The appsrc is leaky: a frame pushed into a full queue would be
+        // dropped silently and never re-sent. Report "not pushed" instead,
+        // so the frame stays dirty and goes out on a later tick.
+        if self.appsrc.current_level_buffers() >= self.appsrc.max_buffers() {
+            return false;
+        }
         let t0 = Instant::now();
 
         // Reuse or create cairo surface
@@ -937,8 +1120,7 @@ impl OverlayRenderer {
 
         let pushed = (|| -> Option<()> {
             let data = surface.data().ok()?;
-            // Copy cairo pixel data into a Vec, then share via Arc<[u8]> so
-            // repush_last_sample can wrap it in a new buffer without copying.
+            // Copy cairo pixel data into a Vec owned by the buffer.
             let mut pixel_data = vec![0u8; buf_size];
             // No R↔B swap needed — render_overlay uses swapped colors so that
             // cairo's BGRA memory layout produces correct RGBA output directly.
@@ -953,24 +1135,23 @@ impl OverlayRenderer {
                 }
             }
 
-            let shared_data: Arc<[u8]> = pixel_data.into();
-            self.last_overlay_data = Some(shared_data.clone());
-
             let t_copy = t0.elapsed();
 
-            // do-timestamp=true on the appsrc sets PTS to the current
-            // pipeline running time automatically. Do NOT set PTS=0 here —
-            // that makes the compositor see the overlay as perpetually stale,
-            // causing it to wait up to its full deadline on every frame.
-
-            // Buffer wraps the Arc'd data (no copy). Buffer refcount is 1 so
-            // BaseSrc can set PTS via do-timestamp without triggering a copy.
-            let buffer = gst::Buffer::from_slice(shared_data);
+            // Stamped for the mixer's next output frame, not "now": a live
+            // mixer composes running time T only once T plus its latency
+            // has passed, so a frame stamped now would show up that much
+            // after the cut it belongs to. See `next_output_time`.
+            let mut buffer = gst::Buffer::from_mut_slice(pixel_data);
+            buffer
+                .get_mut()
+                .expect("a new buffer is writable")
+                .set_pts(self.next_output_time());
             let sample = gst::Sample::builder()
                 .buffer(&buffer)
                 .caps(&self.caps)
                 .build();
             self.appsrc.push_sample(&sample).ok()?;
+            self.has_frame = true;
 
             let t_push = t0.elapsed();
 
@@ -992,51 +1173,230 @@ impl OverlayRenderer {
         pushed
     }
 
-    /// Re-push the last overlay frame without re-rendering.
+    /// The running time to stamp new overlay data with: the start of the
+    /// multiview mixer's next output frame but one.
     ///
-    /// Creates a new GstBuffer wrapping the shared pixel data (Arc refcount
-    /// bump only — no pixel copy). The new buffer has refcount=1, so BaseSrc's
-    /// do-timestamp can set PTS without triggering make_writable copies.
-    fn repush_last_sample(&self) -> bool {
-        if let Some(ref data) = self.last_overlay_data {
-            let buffer = gst::Buffer::from_slice(data.clone());
-            let sample = gst::Sample::builder()
-                .buffer(&buffer)
-                .caps(&self.caps)
-                .build();
-            self.appsrc.push_sample(&sample).is_ok()
+    /// The mixer's position is the end of its last output frame, i.e. the
+    /// start of the next one; videoaggregator takes a pad's buffer for the
+    /// output frame its start falls in. One frame of margin keeps the stamp
+    /// ahead of the mixer while the data travels to it (appsrc, queue,
+    /// upload): data stamped before the output frame being composed counts
+    /// as late, and the mixer would wait for the overlay pad until its
+    /// deadline. Without a position yet (no output so far), the mixer's
+    /// timeline starts at 0. Never goes backwards: a GAP ending before the
+    /// pad's last one is dropped.
+    fn next_output_time(&mut self) -> gst::ClockTime {
+        let candidate = match self.mixer.as_ref() {
+            Some(weak) => weak
+                .upgrade()
+                .and_then(|m| mixer_output_position(&m))
+                .map_or(gst::ClockTime::ZERO, |p| p + self.frame_duration),
+            // Not linked to a mixer we know: fall back to now.
+            None => self
+                .appsrc
+                .current_running_time()
+                .unwrap_or(gst::ClockTime::ZERO),
+        };
+        let stamp = self.last_stamp.map_or(candidate, |l| l.max(candidate));
+        self.last_stamp = Some(stamp);
+        stamp
+    }
+
+    /// Tell the compositor to keep showing the last overlay frame.
+    ///
+    /// Sends a GAP event flagged `MISSING_DATA` covering the next frame. The
+    /// aggregator turns it into an empty gap buffer, so the live compositor
+    /// has data queued on the overlay pad and composes on time, and
+    /// videoaggregator keeps the pad's current frame for a missing-data gap.
+    /// Re-pushing the pixels instead would upload an identical full-canvas
+    /// frame to the GPU on every tick.
+    ///
+    /// Unlike buffers, events are not bounded by the appsrc's `max-buffers`
+    /// or by the queue after it, so a mixer that stopped consuming would
+    /// collect one GAP per tick without end. Skip the GAP while two have not
+    /// reached the mixer yet — the same bound the leaky appsrc puts on
+    /// buffers — and send none unless PLAYING (a paused live mixer consumes
+    /// nothing). A stopped appsrc (READY or below) has dropped its queue: the
+    /// count starts over and the next tick re-sends a frame.
+    fn keep_last_frame(&mut self) -> bool {
+        if !self.has_frame {
+            return false;
+        }
+        let appsrc_state = self.appsrc.current_state();
+        if appsrc_state < gst::State::Paused {
+            self.gaps_queued.store(0, Ordering::Relaxed);
+            self.force_dirty.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if appsrc_state != gst::State::Playing {
+            return false;
+        }
+        if self.gaps_queued.load(Ordering::Relaxed) >= 2 {
+            return false;
+        }
+        // Stamped like the frames: the mixer's next output frame.
+        let gap = gst::event::Gap::builder(self.next_output_time())
+            .duration(self.frame_duration)
+            .gap_flags(gst::GapFlags::DATA)
+            .build();
+        // Count it before sending: the probe may see it leave first.
+        self.gaps_queued.fetch_add(1, Ordering::Relaxed);
+        if self.appsrc.send_event(gap) {
+            true
         } else {
+            let _ = self
+                .gaps_queued
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_sub(1))
+                });
             false
         }
     }
 }
 
+/// The running time at which `mixer` (an aggregator) starts its next output
+/// frame: its position (the end of its last output frame, in stream time)
+/// converted through its output segment. `None` before its first output.
+fn mixer_output_position(mixer: &gst::Element) -> Option<gst::ClockTime> {
+    let stream_time = mixer.query_position::<gst::ClockTime>()?;
+    let running_time = mixer
+        .static_pad("src")
+        .and_then(|pad| pad.sticky_event::<gst::event::Segment>(0))
+        .and_then(|ev| {
+            let segment = ev.segment().downcast_ref::<gst::ClockTime>()?.clone();
+            let position = segment.position_from_stream_time(stream_time)?;
+            segment.to_running_time(position)
+        });
+    Some(running_time.unwrap_or(stream_time))
+}
+
+/// The aggregator sink pad the appsrc's chain ends in: follows the static
+/// `src` pads downstream until the peer belongs to an aggregator.
+fn mixer_sink_pad_downstream_of(appsrc: &gst_app::AppSrc) -> Option<gst::Pad> {
+    let mut src = appsrc.static_pad("src")?;
+    for _ in 0..8 {
+        let peer = src.peer()?;
+        let el = peer.parent_element()?;
+        if el.is::<gstreamer_base::Aggregator>() {
+            return Some(peer);
+        }
+        src = el.static_pad("src")?;
+    }
+    None
+}
+
 /// Global registry of overlay renderers, keyed by block instance ID.
-fn overlay_renderers() -> &'static Mutex<HashMap<String, Arc<Mutex<OverlayRenderer>>>> {
-    static INSTANCE: OnceLock<Mutex<HashMap<String, Arc<Mutex<OverlayRenderer>>>>> =
-        OnceLock::new();
+fn overlay_renderers() -> &'static OverlayRegistry<Arc<Mutex<OverlayRenderer>>> {
+    static INSTANCE: OnceLock<OverlayRegistry<Arc<Mutex<OverlayRenderer>>>> = OnceLock::new();
     INSTANCE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register_overlay_renderer(block_id: &str, renderer: Arc<Mutex<OverlayRenderer>>) {
+pub fn register_overlay_renderer(
+    flow_id: FlowId,
+    block_id: &str,
+    renderer: Arc<Mutex<OverlayRenderer>>,
+) {
     if let Ok(mut map) = overlay_renderers().lock() {
-        map.insert(block_id.to_string(), renderer);
+        map.entry(flow_id)
+            .or_default()
+            .insert(block_id.to_string(), renderer);
     }
 }
 
-pub fn get_overlay_renderer(block_id: &str) -> Option<Arc<Mutex<OverlayRenderer>>> {
-    overlay_renderers().lock().ok()?.get(block_id).cloned()
+pub fn get_overlay_renderer(
+    flow_id: &FlowId,
+    block_id: &str,
+) -> Option<Arc<Mutex<OverlayRenderer>>> {
+    Some(
+        overlay_renderers()
+            .lock()
+            .ok()?
+            .get(flow_id)?
+            .get(block_id)?
+            .clone(),
+    )
 }
 
-pub fn unregister_overlay_renderer(block_id: &str) {
-    if let Ok(mut map) = overlay_renderers().lock() {
-        map.remove(block_id);
+/// Drop every overlay registration belonging to a flow.
+///
+/// Keyed off the flow rather than off a block list: a flow edited while running
+/// no longer matches the ids its pipeline was built from, and a build that
+/// failed before the pipeline existed leaves registrations behind with no
+/// `PipelineManager` to consult. Either case strands the timer thread started
+/// by [`start_overlay_timer`] — its `still_mine` check is what stops it.
+///
+/// Call this from the single flow teardown path, so every way a pipeline goes
+/// away reaches it, and before the pipeline is dropped, so the timer is not
+/// still rendering into an appsrc on its way to NULL.
+pub fn unregister_flow(flow_id: &FlowId) {
+    if let Ok(mut map) = overlay_states().lock() {
+        map.remove(flow_id);
     }
+    let stopped = match overlay_renderers().lock() {
+        Ok(mut map) => map.remove(flow_id).map_or(0, |blocks| blocks.len()),
+        Err(_) => 0,
+    };
+    if stopped > 0 {
+        debug!(
+            "Unregistered {} vision mixer overlay(s) for flow {}",
+            stopped, flow_id
+        );
+    }
+}
+
+/// Join handles for every overlay timer thread started in this process.
+fn overlay_timer_handles() -> &'static Mutex<Vec<JoinHandle<()>>> {
+    static INSTANCE: OnceLock<Mutex<Vec<JoinHandle<()>>>> = OnceLock::new();
+    INSTANCE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Makes every overlay timer thread leave its loop at the next tick,
+/// regardless of registry state.
+static OVERLAY_TIMERS_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Timer threads currently inside their loop.
+static OVERLAY_TIMERS_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of overlay timer threads currently running.
+pub fn overlay_timers_running() -> usize {
+    OVERLAY_TIMERS_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Stop every overlay timer thread and wait for it to exit.
+///
+/// Must run before `main` returns: these threads call cairo, and pixman frees
+/// its global implementation chain from a `__cxa_atexit` destructor while other
+/// threads are still running, so cairo entered after `exit()` walks freed heap.
+///
+/// Terminal, and bounded by one frame interval plus one render. The appsrc is
+/// leaky and non-blocking, so a render in flight cannot stall the join.
+pub fn shutdown_overlay_timers() {
+    OVERLAY_TIMERS_SHUTDOWN.store(true, Ordering::SeqCst);
+    let handles: Vec<JoinHandle<()>> = match overlay_timer_handles().lock() {
+        Ok(mut h) => std::mem::take(&mut *h),
+        Err(mut poisoned) => std::mem::take(&mut **poisoned.get_mut()),
+    };
+    let count = handles.len();
+    for handle in handles {
+        if let Err(e) = handle.join() {
+            warn!("Overlay timer thread panicked during shutdown: {:?}", e);
+        }
+    }
+    if count > 0 {
+        debug!("Joined {} overlay timer thread(s)", count);
+    }
+}
+
+/// Clear the shutdown flag so a later test in the same process can start
+/// another overlay timer.
+#[cfg(test)]
+pub fn reset_overlay_timers_shutdown_for_test() {
+    OVERLAY_TIMERS_SHUTDOWN.store(false, Ordering::SeqCst);
 }
 
 /// Trigger an immediate overlay re-render (called from API on state changes).
-pub fn trigger_overlay_update(block_id: &str) {
-    if let Some(renderer) = get_overlay_renderer(block_id) {
+pub fn trigger_overlay_update(flow_id: &FlowId, block_id: &str) {
+    if let Some(renderer) = get_overlay_renderer(flow_id, block_id) {
         if let Ok(mut r) = renderer.lock() {
             let pushed = r.render_if_dirty();
             debug!(
@@ -1057,11 +1417,16 @@ pub fn trigger_overlay_update(block_id: &str) {
 
 /// Start the overlay push timer.
 ///
-/// Pushes at the multiview framerate so the compositor always has a current
-/// buffer on the overlay pad. Only re-renders when state actually changes
-/// (PGM/PVW switch, clock tick); otherwise re-pushes the last sample.
-/// The thread stops when the renderer is unregistered (flow stop).
+/// Ticks at the multiview framerate so the compositor always has data on the
+/// overlay pad. Only re-renders and pushes a frame when state actually changes
+/// (PGM/PVW switch, clock tick); otherwise sends a GAP that keeps the last one.
+///
+/// Stops when the renderer is unregistered ([`unregister_flow`], on every flow
+/// teardown path) or on [`shutdown_overlay_timers`] (process exit), which joins
+/// the kept handle. As a backstop it also stops once its appsrc has no parent,
+/// so a teardown path that forgets to unregister cannot strand it forever.
 pub fn start_overlay_timer(
+    flow_id: FlowId,
     block_id: String,
     renderer: Arc<Mutex<OverlayRenderer>>,
     mv_framerate: (i32, i32),
@@ -1069,12 +1434,27 @@ pub fn start_overlay_timer(
     let frame_interval = std::time::Duration::from_nanos(
         (mv_framerate.1 as u64 * 1_000_000_000) / mv_framerate.0.max(1) as u64,
     );
-    std::thread::Builder::new()
+    // Reap finished handles so they do not accumulate across flow restarts.
+    if let Ok(mut handles) = overlay_timer_handles().lock() {
+        handles.retain(|h| !h.is_finished());
+    }
+
+    OVERLAY_TIMERS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new()
         .name(format!(
             "overlay-timer-{}",
             &block_id[..8.min(block_id.len())]
         ))
         .spawn(move || {
+            // Decrements on every exit path, including a panic.
+            struct RunningGuard;
+            impl Drop for RunningGuard {
+                fn drop(&mut self) {
+                    OVERLAY_TIMERS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _running = RunningGuard;
+
             debug!("Overlay timer started for {}", block_id);
             // Wait for pipeline to reach PLAYING before pushing first frame.
             // The appsrc needs caps negotiation to complete first.
@@ -1083,13 +1463,31 @@ pub fn start_overlay_timer(
             // thread observes the unregistration — presence alone would keep
             // the old thread (and its strong AppSrc ref) alive forever.
             let still_mine = |r: &Arc<Mutex<OverlayRenderer>>| {
-                get_overlay_renderer(&block_id)
+                if OVERLAY_TIMERS_SHUTDOWN.load(Ordering::SeqCst) {
+                    return false;
+                }
+                get_overlay_renderer(&flow_id, &block_id)
                     .map(|cur| Arc::ptr_eq(&cur, r))
                     .unwrap_or(false)
             };
+            // Backstop for a missed unregistration. A pipeline unparents its
+            // children when it finalizes, so an appsrc with no parent means the
+            // flow this thread belongs to is gone. Without it, a teardown path
+            // that forgets `unregister_flow` costs a thread rendering at full
+            // framerate for the life of the process; with it, one poll.
+            //
+            // Not a substitute for the unregistration: it only fires once the
+            // pipeline actually finalizes, so a leaked strong reference — the
+            // case teardown already logs "still alive after drop" for — defeats
+            // this too.
+            let appsrc = match renderer.lock() {
+                Ok(r) => r.appsrc.clone(),
+                Err(_) => return,
+            };
+            let orphaned = move || appsrc.parent().is_none();
             let ready = loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                if !still_mine(&renderer) {
+                if !still_mine(&renderer) || orphaned() {
                     break false;
                 }
                 if let Ok(r) = renderer.lock() {
@@ -1099,12 +1497,14 @@ pub fn start_overlay_timer(
                 }
             };
             if !ready {
-                debug!("Overlay timer exiting early (renderer unregistered)");
+                debug!("Overlay timer exiting early (renderer unregistered or appsrc orphaned)");
                 return;
             }
             debug!("Overlay appsrc PLAYING, pushing initial frame");
-            if let Ok(mut r) = renderer.lock() {
-                r.render_if_dirty();
+            if still_mine(&renderer) {
+                if let Ok(mut r) = renderer.lock() {
+                    r.render_if_dirty();
+                }
             }
             // Deadline-based loop: advance by frame_interval per tick so that
             // render/push time doesn't accumulate as drift.
@@ -1120,7 +1520,7 @@ pub fn start_overlay_timer(
                     // spinning a catch-up burst.
                     next_tick = now;
                 }
-                if !still_mine(&renderer) {
+                if !still_mine(&renderer) || orphaned() {
                     debug!("Overlay timer stopping for {}", block_id);
                     break;
                 }
@@ -1128,12 +1528,20 @@ pub fn start_overlay_timer(
                     r.render_if_dirty();
                 }
             }
-        })
-        .unwrap_or_else(|e| {
-            warn!("Failed to start overlay timer: {}", e);
-            // Return a dummy handle — the overlay just won't update the clock
-            std::thread::spawn(|| {})
         });
+
+    match spawned {
+        Ok(handle) => {
+            if let Ok(mut handles) = overlay_timer_handles().lock() {
+                handles.push(handle);
+            }
+        }
+        Err(e) => {
+            // Thread never ran, so its guard never will.
+            OVERLAY_TIMERS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            warn!("Failed to start overlay timer: {}", e);
+        }
+    }
 }
 
 /// Collect the input indices that contribute to a PiP composition (background
@@ -1319,9 +1727,10 @@ fn render_overlay(
     cr.set_font_size(layout.label_font_size);
 
     let sc = layout.scale;
+    let labels = state.labels();
     for i in 0..layout.num_inputs.min(layout.label_positions.len()) {
         let pos = &layout.label_positions[i];
-        let label = state.labels.get(i).map_or("", String::as_str);
+        let label = labels.get(i).map_or("", String::as_str);
         draw_label_centered(
             cr,
             label,

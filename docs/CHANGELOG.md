@@ -2,6 +2,590 @@
 
 All notable changes to the Strom GStreamer Flow Engine project.
 
+## [Unreleased]
+
+### Added
+- Media Player: timeline mode (replay). A player plays an indexed source (a TAMS flow, `tams+https://<gateway>/flows/<flow_id>`) on a timeline that can be scrubbed, jogged and played at any speed, from -8x to 8x. Players with the same `group` form a replay group with one cursor and one speed; the group shares TAI time, and each player has its own frame grid (**Output Framerate**). TAMS sources authenticate with the same properties as TAMS Output: `auth_mode`, `api_token` and `osc_service_id`. In a growing source, segments registered late are found, the live poll runs off the fetch loop, a decoder that hangs is bounded, and video that is not H.264 fails with an error that names it. See [MEDIA_LIBRARY.md](MEDIA_LIBRARY.md)
+- Replay diagnostics (`GET /api/replay/{flow_id}/{group}/diagnostics`, or `?diagnostics=1` on the WebSocket): per angle the decoder, its workers, failed decodes, average and longest decode and the latest decodes per segment; for the group the live edge's age, step and when it last stepped
+- Replay control API, version 2: discovery (`GET /api/replay` with `api_version` and `features`, `GET /api/replay/{flow_id}`, `GET /api/replay/{flow_id}/{group}`), `POST .../command`, `GET .../state` and a WebSocket at `.../ws`, with one schema for REST and WebSocket. Times are `t`, nanoseconds on the group's axis as a string, with `utc` only for real TAI; no frame numbers. Commands: seek (to `t`, `utc`, `from_live_ms` or `rel_ms`), jog on the source or output grid, speed, ramps, cue and bounded play, live, end, marks (also at a given point), `follow_live`; every command can carry a `client_ref`, echoed in the response and in the events it causes. A typed state (motion, on air, range with a smooth live edge estimate that never steps back, angles, readiness, live margin, grids), numbered events (`ended`, `live`, `range_changed`, `ready`) with a cause, `lagged` when a socket drops events, and 409 `out_of_range` for a range outside the media. See [REPLAY_API.md](REPLAY_API.md)
+- Media Player, timeline mode: replay group properties `live_margin_ms` (empty = the live edge's step + 400 ms, 800 to 3000 ms), `follow_live` (off = review mode, never live by itself), `jog_grid` (`source` or `output`), `start_mode` (`paused`, `first` or `live`: live once every angle is ready) and `offset_ms` (trim: moves an angle on the group's time axis)
+- Replay pages: an operator page for a replay group at `/player/replay/{flow_id}/{group}` (transport, angles through the vision mixer, marks and clips), and a diagnostics page at `/player/replay-diagnostics/{flow_id}/{group}` (the old `/player/replay-lab/...` redirects there): latency from command to screen, read from the burned-in Reference Timestamp code or the test bitstrip, with a breakdown (server, pipeline, browser), random-seek runs, TAI and UTC per angle and their offset, the live edge (known, estimated, age, step) and margin, gaps per angle, and per-segment decoding
+- Reference Timestamp block: stamps each buffer with its clock time (UTC or TAI) as a `GstReferenceTimestampMeta`, and can burn that time into the picture. Branches of one flow stamp equal running times alike, also after a clock jump. A capture time set upstream wins, converted to the block's timescale. With burn-in, GPU memory and any raw pixel format are adapted, and encoded video fails the flow with an error that says so. In a non-live flow the preroll frame is not stamped
+- TAMS Output: segments are cut on a TAI grid, and `segment_duration_ms` allows segments shorter than a second. The block asks upstream for a keyframe on each grid point, warns when a boundary still leaves the grid, and writes video `essence_parameters` on its flows
+- Video Encoder: `min_keyframe_request_interval_ms` (default 1000, at most 60000; 0 honours every request) sets the floor on keyframes forced by downstream requests, which was a fixed 1 s
+- Replay page: a margin selector next to LIVE (0.5 to 2.0 s, kept in the browser) sets `margin_ms` for every `live` command, and changing it while following live re-sends `live`. The page shows the margin in use when the server's differs, warns when the margin is under the live edge's step plus 0.3 s, and while following live the timeline puts the playhead the margin in from its right edge
+- API: `GET /api/flows/{flow_id}/blocks/{block_id}/pgm-endpoint` returns the WHEP endpoint fed by a vision mixer's PGM output, like `multiview-endpoint`
+- Media Player: a timeline player has a Replay button in the properties panel that opens the replay page for its group, and a Diagnostics button that opens the diagnostics page
+- TAMS Output sends an `X-Idempotency-Key` with each segment registration, derived from the flow, object and timerange, so a retry of the same segment carries the same key. A retry after the store answered with a failure (a 200 partial failure or a 4xx) gets a new key, since a store may replay the cached failure to the same key. A 409 (OpenTAMS: a try with the same key is still in flight) is retried with the same key, and the segment is kept rather than discarded. Stores that require it (OpenTAMS) accept the segments; others ignore the header
+- TAMS Output: audio `essence_parameters` (`sample_rate`, `channels`, `codec_parameters`) as the TAMS audio flow schema requires, and `audio_labels` (e.g. `PGM,IS`) and `audio_languages` (e.g. `swe,eng`) per audio track. Labels must be unique and not `video` or `audio-<k>`, neither list may have more entries than there are tracks, and a language is written in the ISO 639-2 form the container uses (`deu` is `ger` in MPEG-TS). In MPEG-TS each track has a fixed PID (video 0x41, audio 0x42, 0x43, ...) and its ISO 639 language descriptor, and the muxed flow collects one segment-less member flow per track (`flow_collection` with role, PID and channel range); a member that fails to register is tried again at the next segment; in MP4 the label is the audio flow's role
+- TAMS Output: `retention_s` (Retention), a rolling buffer. Set (at least 30 s; 0 = off, the default), the block deletes the segments of its TAMS flows that end more than that long ago, through the store's index (`DELETE /flows/{id}/segments?timerange=_<cutoff>)`), so the store removes the media objects no other flow references and a clip copied into its own flow survives. The cutoff is on the segment grid, so video and audio flows lose the same segments. It runs off the streaming thread every tenth of the window (5 to 60 s), only while the flow runs; a failing store is logged and retried on the next round, never stops the recording. With a `tams_key` the flows outlive a run, and earlier runs older than the window are deleted too. A hook for ranges that must survive (clips) exists in the code; nothing sets it yet
+- Media Player, timeline mode: the timeline's start follows a store that deletes old media. The start is looked up every 10 s, and at once when a fetch finds a segment gone (404/410); what was deleted leaves the index and the cache, a paused cursor or a seek into it lands on the new start, and a gone segment is not retried or counted as a fetch error
+- Replay control API: the angle state has `available_from`, the instant where the angle's buffer starts now (follows retention), and the diagnostics count `gone_segments` per angle, segments a fetch found deleted from the store. The diagnostics page shows both
+- TAMS Output: `tams_key` (TAMS Key), an optional key that every TAMS id of the block (source, flows, track and Multi-Flow members) derives from instead of the block id. A product that creates a new Strom flow with new block ids for each run (Open Live, on every activation of a production) sets a key that is stable for it, e.g. `<production id>/<source>`, so a restarted production writes to the same TAMS flows and replay keeps the earlier recording. Unset, the ids derive from the Strom flow id and the block id. `tams_source_id` still sets the source id, and two running TAMS Outputs with the same key on one gateway are refused like two with the same block id, also two blocks of one flow (a copied block keeps its key). Set when the flow starts; not changeable while it runs
+- Replay control API: switch a timeline player's source at runtime, without a flow rebuild, with `source {source, block?}` or as part of `cue {in, out, source?, block?}` (`block` may be left out when the group has one angle). The player keeps its decoders and output, fetches and decodes the new source at the cursor, holds its last picture until the new source has the frame, then shows it (event `source_changed`). A cue parks on its in point, so `cue {source}` then `play` starts from a decoded frame. Refused (409) in a group without a common time (`unanchored`); the new source must be in the player's store. A switch that cannot finish (not on real TAI, not decodable into the output's layout, no picture within 10 s) leaves the old source on (event `source_failed`). The angle state has `source` and `pending_source`; feature `source_switch`. See [REPLAY_API.md](REPLAY_API.md)
+- Replay control API: a clip queue in the engine. `cue_next {in, out, speed?, end_action?, source?, block?, replace?}` queues a clip to play when the clip playing (the group's cue) reaches its out point, and `clear_queue` empties the queue. The swap is on the running time the out point is reached, so every angle changes on the same tick, without a gap: each player prepares the next clip while the current one plays (a second lane fetched and decoded at the clip's in point, with the clip's source or the one shown) and shows it from the tick the clip starts. Each clip has its own speed; with nothing queued the ending clip's `end_action` applies (with a clip queued, also over `loop`). Events `ended` and `item_started` carry the clips' `client_ref`; the state has `queue {clip_ref, waiting}`. `live`, `end` and any command that drops the cue (`uncue`, a seek or jog out of it) empty the queue. The playlist stays the client's. Feature `cue_next`. See [REPLAY_API.md](REPLAY_API.md)
+- Replay: a time offset per source for the whole flow, the flow property `source_offsets_ms` (source URI or id to ms). Every timeline player that shows the source uses it, in every group, after a source switch and for a queued clip on that source; a running flow's players move at once when it changes. `GET`/`PATCH /api/flows/{flow_id}/source-offsets` reads it and sets or removes (`null`) entries. A player's own `offset_ms` is now the fallback for a source the flow does not list, so existing flows work as before. Feature `source_offsets`. See [REPLAY_API.md](REPLAY_API.md)
+- API: `GET /api/flows/{flow_id}/blocks/{block_id}/whep-endpoint?pad=<output pad>` returns the WHEP endpoint fed by an output pad of any block, with the same search as `pgm-endpoint`. The replay page uses it to show each player's own WHEP output when the flow has no vision mixer
+
+### Changed
+- API: `multiview-endpoint` and `pgm-endpoint` respond with `WhepEndpointResponse` (same JSON shape; `MultiviewEndpointResponse` remains as an alias)
+- TAMS Output: parked segments are uploaded by one server-wide background drainer instead of each flow's uploader, so a backlog no longer holds back the live edge (after a long store outage the live uploads lagged 5 to 13 s while the backlog drained). The live uploader only uploads new segments and parks those it cannot upload. The drainer starts with the server and uploads parked segments whether or not their flow runs, also for a stopped or deleted flow: one at a time, flows in turn, oldest first, and never while a live uploader has segments waiting in its queue (one drain upload may run beside a live upload in flight). A failing gateway backs off, up to 2 minutes. Each flow directory gets a `park.json` with what the drainer needs (gateway, TAMS flow and its spec, auth mode), without secrets. Credentials come from memory or the environment: the PAT set with `PUT /api/osc/pat/{key}` or `STROM_OSC_PAT`, the block's own token while the server has run the flow, or `STROM_TAMS_API_TOKEN` for an allow-listed gateway; without them the segments wait, and setting a PAT wakes the drainer
+- TAMS Output: parking has server-wide limits instead of a per-flow cap. All parked segments under the park root together are capped by `STROM_TAMS_PARK_MAX_TOTAL_MB` (default 10 % of the volume, at most 32 GiB), and parking keeps `STROM_TAMS_PARK_MIN_FREE_MB` free on the root's volume (default 10 % of the volume, at least 5 GiB and at most 32 GiB). A value that is not a whole number of MiB is warned about and the default used. Past either, the oldest parked segments of the whole server, of any flow, are deleted, so every flow keeps the same window back in time; when deleting all of them would not be enough, nothing is deleted and the new segment is dropped with an error instead of parked, and the flow keeps running. A segment that is parked already (a retry) takes no new space and is never deleted for it. Parked segments and their sidecars are synced to disk, and a park never runs on a GStreamer streaming thread. A warning is logged at 50 % and 80 % of the cap, an error when segments are deleted for space. `STROM_TAMS_PARKED_MAX_MB` and `STROM_TAMS_PARKED_MAX_SEGMENTS` no longer cap by default (were 8192 MiB and 20000 per flow); set, they still cap each flow
+- TAMS Output keeps its segment files, parked ones included, in `<data_dir>/tams-park/<TAMS flow id>_<gateway hash>` instead of `<temp dir>/strom-tams-<block>-<suffix>`, so parked segments survive a reboot and a recreated Strom flow that writes the same TAMS flows to the same gateway finds its backlog. A run that writes the same TAMS flow to another gateway gets a directory of its own, so a backlog is always uploaded to the gateway it was parked for. `STROM_TAMS_PARK_DIR` sets another root. Directories of the old layout are not migrated; a warning at startup lists those that still hold parked segments
+- Media Player: an explicit `mode` property (`playlist`, `stinger`, `timeline`) selects what the block does, and the properties panel shows only the properties of that mode. `stinger_mode=true` becomes `mode=stinger`. The Playlist button and transport controls are hidden for a timeline player
+- TAMS Output: `segment_duration_ms` (default 2000, at least 200) replaces `segment_duration_secs`
+- Video Encoder: the keyframe-request floor applies only to requests for a keyframe now (a WebRTC viewer's PLI). Requests for a keyframe at a given running time (TAMS Output's grid, `splitmuxsink` in a segmenting recorder) always pass. A request for a keyframe now that comes within the floor is held back and sent when the floor runs out; a keyframe forced by a scheduled request also counts towards the floor. The GStreamer base-class property `min-force-key-unit-interval` delayed both kinds, which moved TAMS Output's segment boundaries off its grid
+- TAMS Output cuts segments itself instead of with `splitmuxsink`, and registers each segment as soon as the frame after it arrives instead of one GOP later
+- Media Player, timeline mode: decoded frames stay in GPU memory when the decoder and the flow downstream both take it: CUDA memory from `nvh264dec` (a GL consumer such as the vision mixer brings it into GL with `cudadownload`, by CUDA-GL interop), GL memory from `vtdec_hw` (sharing the flow's GL context). The frame store holds those buffers, so a frame is no longer downloaded to RAM, copied and uploaded again. Other decoders and system-memory consumers keep NV12 in system memory. `STROM_REPLAY_FRAME_MEMORY` (`auto`, `system`, `cuda`, `gl`) narrows the choice, and `STROM_REPLAY_DECODED_MB` budgets the memory the frames are in
+- TAMS Output: segment files carry a per-run id in their name (`seg_<run>_<n>`), so a new run in the same directory never overwrites segments an earlier run left parked
+- Replay page: the timeline window keeps the playhead in its right half. Near live the window ends at the live edge; further behind, the playhead stays in the middle and a LIVE tab at the right edge shows how far live is past the scale (click to go live). A finished recording ends the window at its last frame
+
+### Fixed
+- Graceful shutdown (SIGINT/SIGTERM): blocks of running flows get to finish their output before Strom exits, the same as when a flow is stopped, so a restart or deploy no longer cuts off a recorder's last fragment. The flows' stop drains run in parallel, at most 10 s in all; a flow with auto-restart still starts again with the next process. No flow starts once shutdown has begun, and a second signal exits at once. Docker's default 10 s `stop_grace_period` can kill Strom before a drain is done: hosts that record should set it to at least 15 s (`docker run --stop-timeout 15`, Kubernetes `terminationGracePeriodSeconds`), see [DOCKER.md](DOCKER.md#stop-grace-period)
+- Stopping a flow: an error the flow keeps running after no longer makes a later stop skip the blocks' stop drains, which cut off a recorder's last fragment. Only an end of stream of the whole flow, or a pipeline that left PLAYING, skips them (#1285)
+- Stopping a flow completes when the HTTP client disconnects during the stop. The request used to be cancelled after the stop drains and skip the rest of the teardown, leaking the vision mixer overlay thread, the flow's endpoints, its bus watch and its CPU cores, and leaving the flow saved as running (#1285)
+- TAMS Output: without a `tams_key`, two Strom flows with a TAMS Output of the same block id wrote to the same TAMS flows (the second was refused at start). The TAMS ids now derive from the Strom flow id and the block id
+- TAMS Output: the drainer of parked segments no longer starves beside healthy live uploads. It paused while any live uploader had a segment waiting, which with several cameras and short segments is nearly always (one segment waiting per uploader is the steady state): on four cameras of 500 ms segments it uploaded one parked segment per 13 s. It now pauses only while one live uploader has 2 segments waiting (live is falling behind; `STROM_TAMS_DRAIN_LIVE_BEHIND`), uploads at once when none waits, and otherwise uploads after holding back for at most 1 s (`STROM_TAMS_DRAIN_MAX_WAIT_MS`)
+- TAMS Output: a flow fails to start when one of its TAMS Outputs would write to a TAMS flow that a TAMS Output of another running flow already writes to on the same gateway, with an error that names both. TAMS flow ids derive from the block id, which is only unique within a flow, so two flows with a TAMS Output of the same id used to interleave their segments in one TAMS flow
+- Replay page: the zoom buttons under the timeline, the header timecodes and the transport buttons no longer shift when a label changes (LIVE or a time, Play or Pause); the timeline row is a three-column grid and the changing labels have fixed widths
+- WHEP Output: a viewer whose ICE gathering reports `complete` a second time no longer aborts Strom. The WHEP signaller in gst-plugin-webrtc 0.15 panics on it inside a GObject callback; seen when viewers connect and drop within a second
+- TAMS Output: the last segment of a run ends at its last frame, the open segment is finished when the flow stops, the mapping from running time to TAI is re-anchored after a sleep or clock jump, and the frame rate and size written to the store follow the flow
+- TAMS Output: segments are parked on disk instead of dropped when the store is unreachable, a channel is full, or the store answers 401/403, and are uploaded later without holding back new segments. A 404 for the flow creates the flow again, registration is idempotent, and slow clock drift no longer re-anchors the TAI mapping
+- OSC: SAT freshness is judged on the wall clock, and a request that gets 401 is retried once with a new SAT
+- TAMS Output: what is parked on disk can be capped per flow directory, by `STROM_TAMS_PARKED_MAX_MB` and `STROM_TAMS_PARKED_MAX_SEGMENTS` (off unless set; the server-wide limits always apply); past the cap the oldest parked segments are deleted, with an error. A parked segment that keeps failing waits longer before its next try (backoff per segment), so it no longer holds back the others
+- TAMS Output: a parked segment's `.meta` sidecar is JSON and is written to a temporary file and renamed, so a sweep never reads one half written. Sidecars in the old format are still read
+- OSC: the gateway host is taken from the parsed URL before a SAT is sent. User info that looks like an OSC host (`https://x.svc.auto.prod.osaas.io:pw@evil.example/`) passed the check and the SAT went to the other host; a gateway URL with user info is now refused
+- TAMS Output: in OSC PAT/SAT mode a SAT goes only to an HTTPS OSC instance of its service, also when the OSC Service ID is set explicitly. A gateway outside OSC that should get SATs is allowed with `STROM_TAMS_ALLOWED_GATEWAYS` (comma-separated URLs) or by being `STROM_TAMS_GATEWAY_URL`. A gateway URL without a scheme fails with a message that it must be an absolute `https://` URL
+- OSC: a SAT is refreshed before its own `exp` when that comes sooner than the usual 50 minutes, and never after it
+- Vision mixer: `pgm-endpoint` and `multiview-endpoint` find a WHEP output behind a pad linked more than once or a block with several outputs (breadth first, not only the first link)
+- Vision mixer: the WHEP search stops at blocks that combine inputs (compositor, audio mixer/router, vision mixer), follows the matching output of a block with several inputs, and returns no endpoint while the nearest WHEP output is not started
+- Replay WebSocket: the socket is closed with a close frame when its group's flow stops, not dropped
+- Replay and replay diagnostics pages: WHEP playback uses the server's ICE and TURN servers from `/api/ice-servers` (`STROM_SERVER_ICE_SERVERS`), like the WHEP player page. Without them ICE failed behind a firewall that only lets TURN through
+- Replay page: the angle buttons under the monitors are no longer covered by them when the window is short or narrow (the stage's grid rows take their content's height)
+- Replay diagnostics page: TAI times show nine nanosecond digits (`1795719399:071504047`, not `1795719399:71504047`), and numbers that update use tabular digits, fixed decimals and fixed or minimum widths, with the tables at content width, so the layout no longer moves as values change
+
+### Upgrade notes
+- TAMS Output: without a `tams_key`, the TAMS source and flow ids now derive from the Strom flow id and the block id, not the block id alone, so a running TAMS Output continues its recording in new TAMS flows after the upgrade. The earlier flows stay in the store as they are. Set `tams_key` to keep writing to the same TAMS flows across new flows
+- TAMS Output: parked segments have server-wide limits instead of a per-flow cap by default (was 8192 MiB and 20000 segments per flow). They apply from the first park after an upgrade: parked segments over them are deleted then, oldest first. Set `STROM_TAMS_PARK_MAX_TOTAL_MB` or `STROM_TAMS_PARK_MIN_FREE_MB` to change them. `STROM_TAMS_PARKED_MAX_MB` or `STROM_TAMS_PARKED_MAX_SEGMENTS`, when set, still cap each flow, and parked segments over that cap are deleted, oldest first, on the drainer's first rescan
+- Saved flows and flows sent through the API with `stinger_mode` are rewritten to `mode` when they are loaded or saved, with a log line per block. The stinger API now asks for "Mode set to Stinger clip source"
+- TAMS Output: saved flows and flows sent through the API with `segment_duration_secs` are rewritten to `segment_duration_ms` (seconds × 1000) when they are loaded or saved, with a log line per block
+- Video Encoder: scheduled keyframe requests are no longer held back by the 1 s floor. An encoder that feeds a recorder which asks for keyframes at given times (TAMS Output, a segmenting recorder) now makes every keyframe it is asked for, so such a flow can get more keyframes than before. WebRTC PLIs are limited as before
+
+### Documentation
+- REPLAY_API.md: driving a replay group over HTTP or WebSocket
+- MEDIA_LIBRARY.md: the Media Player's modes, and timeline mode
+- BLOCK_GUIDELINES.md: a block that writes files through a muxer finishes the open file when its flow stops
+- UPSTREAM_NOTES.md: `GstSystemClock` TAI on macOS, `vtdec_hw` at EOS, `splitmuxsink` closing a fragment one GOP late, `appsrc` linking to `mp4mux`'s audio pad, `min-force-key-unit-interval` delaying scheduled requests, and the WHEP signaller's panic on a second ICE `complete`
+
+---
+
+## [0.8.4] - 2026-11-18
+
+### Fixed
+- MPEG-TS/SRT Input: with `ignore_pcr` (the default since 0.4.10), tsdemux anchored every stream once, on the first PES it parsed. A sender that sends video further ahead of its PTS than audio could have its audio stamped hundreds of milliseconds before it arrived, for the whole connection, and a mixer dropped that input without a word (#1265). The block now retimes its output from when the SRT data arrives: the stream that arrives latest sets one shared offset, so A/V sync is kept, and it lands `arrival_margin_ms` (100 ms) inside the configured SRT latency. Video with B-frames keeps its timing. New block properties `arrival_retiming` (default on; off restores the old behaviour) and `arrival_margin_ms`. Streams the old anchor placed too early now get some extra delay (#1272)
+
+### Documentation
+- UPSTREAM_NOTES.md: tsdemux `ignore-pcr` anchoring, `srtsrc` timestamps and reported latency, and a `srtsrc` stop that can hang with `keep-listening` (#1272)
+
+---
+
+## [0.8.3] - 2026-11-16
+
+### Fixed
+- MPEG-TS/SRT and EFP/SRT Output: a caller or rendezvous output without a peer no longer keeps a CPU core at 100 %, for example while nobody is connected on the other side of an SRT relay. On GStreamer 1.24 and later a calling `srtsink` always waits for its connection; the block's `wait_for_connection` setting now applies to listeners only (#1270)
+- Startup: a Kubernetes service link value such as `STROM_PORT=tcp://192.0.2.10:8080`, injected when a Service is named `strom`, is ignored with a warning instead of crashing Strom; the port then comes from `STROM_SERVER_PORT`, the config file or the default (#1269)
+- Docker: the images find an NVIDIA driver mounted at `/usr/local/nvidia` (Kubernetes device plugins without the NVIDIA container toolkit), so NVENC/NVDEC, NVML and EGL work there; `strom-full` no longer puts an empty element in `LD_LIBRARY_PATH` and `GST_PLUGIN_PATH` (#1268)
+
+### Documentation
+- DOCKER_GPU_SETUP.md: Kubernetes GPU nodes (#1268)
+- DOCKER.md: Kubernetes service links and `STROM_PORT` (#1269)
+
+---
+
+## [0.8.2] - 2026-11-13
+
+Strom can run where its own ports cannot be reached from outside (Kubernetes, NAT, Docker on a bridge network): SRT blocks dial out through named SRT relays ([srt-splice](https://github.com/Eyevinn/srt-splice)), and `GET /api/capabilities` tells clients what works on the network Strom runs on. See [CLOUD_CONNECTIVITY.md](CLOUD_CONNECTIVITY.md) and [SRT_RELAY.md](SRT_RELAY.md).
+
+### Upgrade notes
+- **`srt_uri` is checked the way GStreamer reads it** (#1262). GStreamer silently ignores some mistakes, so a URI that looked encrypted could run unencrypted. A flow whose `srt_uri` has a wrong-case key or mode, a duplicate key, a bad percent escape, or a passphrase outside 10–80 bytes now fails to start instead of running with the value ignored. Check saved flows with SRT blocks before upgrading.
+- **A query key without a value is refused** (#1262): `srt://:5000?latency` segfaults GStreamer 1.28.6 in the srt plugin. The SRT blocks, the Media Player and the stinger analysis now refuse such a URI with an error that names the key.
+- **New configuration**, all optional; without it Strom behaves as before:
+  - `[network] inbound_reachable` / `STROM_INBOUND_REACHABLE` (default `true`). Set `false` in Kubernetes or behind NAT: SRT listener and rendezvous are then reported as unavailable, and the UI warns on them (#1260).
+  - `[relays.srt.<name>] public` / `internal`, and the environment variables `STROM_SRT_RELAY_PUBLIC` and `STROM_SRT_RELAY_INTERNAL` (the `default` relay) and `STROM_SRT_RELAYS=name=public[|internal],...` (named relays) (#1262).
+
+### Added
+- SRT relays: `srt_uri` `srt+relay://<id>[@<relay>]` in the MPEG-TS/SRT and EFP/SRT Input and Output blocks dials a named relay as a caller, so the block needs no port the outside can reach. The properties panel edits `srt_uri` as fields (Listener / Caller / Relay), with copy address, QR code and VLC for the address the other side dials, and warnings for no passphrase, a short or reused id and an unknown relay (#1262)
+- API: `GET /api/capabilities` reports inbound reachability, the port pool, the SRT modes that can work, the configured SRT relays (name and public address) and whether ICE servers are configured, never ICE credentials or internal addresses (#1260)
+
+### Fixed
+- MPEG-TS/SRT and EFP/SRT Output: an output in caller or rendezvous mode without a peer no longer stalls the rest of the flow; it drops only its own data, through a leaky queue bounded by time from the pipeline latency (#1261)
+- Video Encoder: AV1 with `tune=zerolatency` starts on SVT-AV1 before 4.0, which includes the Windows GStreamer build and Ubuntu 26.04 (#1249)
+
+### Security
+- SRT URIs, stream ids and relay ids are redacted in logs, and the passphrase is masked on screen (#1262)
+
+### Documentation
+- CLOUD_CONNECTIVITY.md: srt-splice for SRT and [uTURN](https://github.com/Eyevinn/uturn) for WebRTC, each on one public UDP port, also as managed services in Eyevinn Open Source Cloud (#1263)
+- SRT_RELAY.md: deploying SRT relays on bare metal, Docker Compose, Kubernetes and OSC (#1262)
+- Block guidelines: a sink that can block on the network must not stall the flow (#1261)
+
+### CI
+- Run Check (Linux) and the GStreamer 1.22 floor check in prebuilt GHCR images (#1247)
+- Run clippy beside the tests, skip docs-only changes, build ARM64 after merge (#1248)
+- macOS timing tests vs the virtual runner (#1249)
+- Tests: run the integration tests as one binary (#1251)
+- Tests: bound the WHEP Output AV1 size-change teardown; skip it on macOS CI (#1255)
+
+---
+
+## [0.8.1] - 2026-11-10
+
+### Fixed
+- Live Recorder: a video that runs behind the pipeline (a mixer and an encoder with lookahead) is no longer shut out of the recording after a short stall (#1242)
+- Thread priority: the internal pipelines of Media Player, WHIP Input and WHIP Output now run at the flow's thread priority and CPU affinity, and show in its thread registry (#1241)
+- Local Input: a Mac camera reports the latency it actually has (150 ms minimum), so an encoder and SRT Output no longer drop its frames as late (#1244)
+
+### Changed
+- Dependencies: strom-dsp v0.2.4, faster on x86 with bit-identical output (#1239)
+
+### Documentation
+- CLAUDE.md and the PR template: lessons from a bug or review go into the repo in the same PR, not into an agent's local memory (#1235)
+
+---
+
+## [0.8.0] - 2026-11-06
+
+The Docker images move to Ubuntu 26.04 and GStreamer 1.28, and most blocks now emit video in the memory they produce it in (GL, CUDA, D3D) and adapt their own inputs. WHIP Output sends video and WHEP Input decodes it. strom-dsp is the audio mixer's default DSP backend, and a new Audio Processor block (experimental) takes a programme to a loudness target. The Video Encoder uses Media Foundation hardware encoders on Windows and gains VP8. This entry covers everything since 0.7.2, including the 0.8.0-alpha.1 to alpha.5 prereleases.
+
+### Upgrade notes
+- **GStreamer:** 1.28 is the target and 1.22 the floor; `install.sh` warns below the floor (#1122). The Docker images move from Ubuntu 25.10 to 26.04 LTS (#1124).
+- **Audio Mixer DSP backend:** a mixer without an explicit `dsp_backend` now uses strom-dsp (#1214). The built-in `rust` backend (lsp-plugins-rs) is removed, and `lv2` is renamed `lsp-lv2`; saved flows with `rust` or `lv2` are rewritten to `stromdsp` and `lsp-lv2` on load (#1226). Strom does not ship the LSP LV2 plugins: install them on the host, or build your own image on top of Strom's. On strom-dsp the main limiter holds its threshold as a ceiling, its 5 ms lookahead adds 5 ms latency to the main bus also while disabled, and turning a stage on or off fades. Compressor thresholds sound as before.
+- **Vision Mixer:** the GPU backend emits GL memory, and the `gl_download` property is removed. Downstream blocks download it themselves (#1119).
+- **Video Encoder:** with profile `auto`, VP9 stays at profile 0 and AV1 at Main, whatever the input's pixel format. Set `profile=none` for the old free negotiation (#1215).
+- **Block properties:** at flow start, a stored property value that its condition rules out (a setting that does not apply to the chosen codec or preset) is left out, and the block uses its default (#1220).
+- **Media Player:** network sources read 10 s ahead by default (`read_ahead_s`, at most 120 s), held in memory. Set 0 for the old behaviour (#1222).
+- **HTTP:** libsoup is forced to HTTP/1.1, for `souphttpsrc` and the HLS/DASH segment downloads. Set `STROM_SOUP_HTTP2=1` to use HTTP/2 again (#1225).
+- **Windows, Intel QSV:** on Core Ultra GPUs (Meteor Lake, Arrow Lake, Lunar Lake) with an Intel driver older than 32.0.101.9150, the `qsv` plugin is disabled, because it corrupts the heap. `STROM_QSV=on` or `off` overrides the check (#1178, #1184, #1209).
+
+### Added
+- WHIP Output: send H.264, VP8 and VP9 video alongside audio (#1086)
+- WHEP Input: decode video to `video_out` outputs (#1085), and give the outputs to the streams that are sending: a silent stream frees its output after `video_stream_timeout_ms` (#1161)
+- Audio Processor (experimental): a broadcast processor from strom-dsp, with loudness AGC, multiband compressor and true-peak limiter, presets for EBU R 128, ATSC A/85, streaming and speech, and meters (#1216); spike guard, expander, clippers, clip budget governor and a low-latency mode (#1218)
+- Audio Mixer: strom-dsp as the default DSP backend (#1214), updated to strom-dsp v0.2.2 and v0.2.3 (#1224, #1230)
+- Video Encoder: Media Foundation hardware encoders on Windows (#1210)
+- Video Encoder: VP8, live libvpx settings for VP8 and VP9, and the VA low-power and V4L2 VP9 encoders (#1227)
+- Video Encoder: a `level` property for H.264 (default `none`) (#1219)
+- Video Format: scale video where it is, with GPU memory scaled on the GPU (#1117)
+- Media Player: read ahead on network sources (#1222)
+- MPEG-TS/SRT Input: map audio outputs to streams in PID order (#1120)
+- Blocks: properties and enum options show only when they apply to the other settings (#1220)
+- EFP: enabled on Windows, with gst-plugin-efp v0.4.1 (#1094)
+
+### Fixed
+- Vision Mixer: emit GL memory (#1119), download GPU memory on the CPU mixer's own inputs (#1121), and the GL PGM mixer no longer waits on the multiview to allocate (#1171)
+- Compositor: download GPU memory on the CPU backend's own inputs (#1138)
+- Inter Input: download GL memory that arrives from another flow (#1118)
+- WHIP Input: emit the decoder's video without a converter (#1128)
+- WHEP Output: follow H.264 and H.265 level changes mid-stream, and fail the flow with a clear error on a change the sink cannot follow (#1219)
+- Local Input: emit video as the source delivers it (#1129), and hold audio and video in a queue so the block reports the latency it can wait (#1168, #1213)
+- NDI: adapt NDI Output's video input, and emit NDI Input's video as it arrives (#1134)
+- DeckLink Output: adapt the video input to the configured mode (#1131), and adapt its audio (#1168)
+- MPEG-TS/SRT Output: build one video input per track (#1150, #1169)
+- Video Format: offer the output size and format to a producer that can choose (#1159)
+- Pipeline: recalculate latency when an element posts a LATENCY message, so a live source into Video Encoder and SRT Output no longer drops frames to QoS (#1208)
+- Buffer age: count samples for buffers ahead of the clock (#1198)
+- Thumbnail tap: scale GL memory in any format or texture target (#1140); detach the branch without the state lock, drop the picture when it detaches, start it before the tee feeds it, and never serve a picture older than `max_age` (#1187, #1189, #1201, #1194); log a thumbnail's 504 at DEBUG (#1193)
+- Audio Mixer: load current values when the mixer editor opens (#1221)
+- Media Player: a parked stinger clip no longer locks its file on Windows (#1174)
+- Storage: one lock for the JSON storage's cache and file (#1207)
+- GPU: find the GL renderer on GStreamer 1.28 (#1199)
+- Frontend: the standalone native frontend gets a Tokio runtime (#1190), and text fields look editable in every theme (#1167)
+- API: the element and pad property endpoints answer 404 for a missing flow, element or pad, as documented, instead of 400 (#1162)
+- Windows: ship GIO's TLS backend and license texts, and report Media Player errors (#1079, #1170)
+- Windows installer: build the MSI as a 64-bit package (#1155), and take the license texts from GStreamer's devel components (#1180)
+- Build: `build.rs` watches the real git dir (#1191)
+
+### Changed
+- Docker: the images move from Ubuntu 25.10 to 26.04 LTS (#1124), and carry the tsdemux PTS rollover fix (#1132)
+- GStreamer: 1.28 is the target and 1.22 the floor (#1122)
+- Audio Mixer: lsp-plugins-rs is removed, and the `lv2` backend is renamed `lsp-lv2` (#1226)
+- Video Encoder: VP9 stays at profile 0 and AV1 at Main by default (#1215)
+- HTTP: libsoup uses HTTP/1.1 (#1225)
+- Windows: Intel QSV is disabled only on Core Ultra GPUs with an old driver (#1178, #1184, #1209)
+- Video adapt: one planner decides scaling, downloads and pins (#1137, #1141, #1146)
+- GPU: retire the global `VideoConvertMode` (#1142)
+- Release: a suffixed tag (`v0.8.0-alpha.1`) is published as a prerelease, not as latest (#1148)
+- Dependencies: monthly round 2026-10 (#1002), utoipa 6 and utoipa-swagger-ui 10 (#1154)
+
+### CI
+- Check that Strom builds and runs on GStreamer 1.22, the floor, and test Linux and macOS on 1.28 (#1123, #1125)
+- Windows: install GStreamer 1.28.8 from the Inno Setup installer (#1126)
+
+### Documentation
+- Collect upstream bugs and odd behaviour in `UPSTREAM_NOTES.md` (#1229)
+- Keep block property descriptions short (#1223)
+
+---
+
+## [0.7.2] - 2026-10-27
+
+### Added
+- Local Output: play audio on a local output device (#1090)
+- Latency: a mixer's latency failure names the inputs behind it (#1073)
+- Vision Mixer: report take morphs and per-input media age (`input_media_age_ms`) (#803)
+
+### Fixed
+- Latency: bridge appsrcs report the latency they can hold, and repeated bus warnings are gated (#1072)
+- WHEP Output: strip the offered profile and level from every viewer's video chain (#896, #899)
+- WHEP Output: the appsink processing deadline no longer delays every viewer (#814)
+- WHIP: zero the processing deadline on whipclientsink's appsinks (#855)
+- MPEG-TS/SRT Input: play the first audio stream of a feed that carries two (#1096)
+- MPEG-TS/SRT Input: an absent SRT peer no longer holds the flow (#812)
+- Outputs: NDI, DeckLink audio and TAMS start without waiting for data (#934)
+- AES67: put a queue right after the input's audiobuffersplit (#1087)
+- Video adapt: download D3D12 and D3D11 memory for inputs that cannot take it (#1093)
+- Video Encoder: adapt the input memory to what the encoder takes. CUDA reaches `nvh264enc` with no copy, and GL, CUDA, D3D12 or D3D11 memory the encoder cannot take is downloaded first. The block no longer uses `autovideoconvert` (#1111)
+- Media Player: share the flow's GL context with the internal pipeline (#1108)
+- Media Player: hold typefind back when a stinger clip loads paused (#1076)
+- Live Recorder: index each MP4 file so browsers start it at once (#1107)
+- API: reading a pad's properties no longer requests the pad (#922)
+- macOS: keep the GUI server out of App Nap as well (#921)
+
+### Changed
+- Remove dead code (#897)
+- Agent tasks: replace the triage/fix protocol with a short triage and review (#1082)
+- Dependencies: rustls 0.23.45 (#1017)
+
+### CI
+- Tests: share AppState, PipelineManager, the block install harness and bus readers across integration tests (#935, #936, #1083)
+- Tests: pin ApiClient request and error behaviour in the frontend (#916)
+- Tests: run the GPU vision mixer tests one at a time, and all of Linux CI past a failure (#1095)
+- Tests: skip tests that fail only on the CI runners, each with the reason (#1067, #1071, #1078, #1084, #1098, #1106, #1109)
+
+### Documentation
+- Correct the pronunciation and explanation of 'Strom' (#1070)
+
+---
+
+## [0.7.1] - 2026-10-12
+
+### Fixed
+- Stinger: decode a clip in software when its hardware decoder refuses it, and keep a failed analysis (#1054)
+- Local Input: multichannel audio is unpositioned, with explicit surround choices (ASIO 3+ channels) (#1059)
+- Headless: run the server on its own thread on Windows and Linux too (#1060)
+- Windows: run OpenGL on the discrete GPU on hybrid laptops (#1061)
+- WHIP Input: restore the default jitterbuffer latency to 200 ms (#1064)
+- Media Player: play HLS with muxed audio and video in passthrough (#1065)
+- Probe: a block without inputs gets no Probe button, and the API answers `400 Block '<id>' has no inputs to probe` instead of a 404 (#1065)
+
+### Changed
+- Media Player: `decode` now defaults to `true`, as on SRT, EFP and WHIP Input (#1065). **Saved flows:** a Media Player that never set `decode` now decodes. If it feeds an encoded-only output (SRT, RTMP, Recorder), that output refuses raw video and the flow fails to start. Set `decode=false` on the Media Player to keep passthrough.
+- WHIP, WHEP: split the block files into input and output modules (#1053)
+
+### CI
+- Tests: fix main-red tests on macOS and Windows (glupload format, partial file size, `filesrc` paths), and run the stinger tests one at a time (#1050, #1051)
+
+### Documentation
+- Catch up with 0.7.0 (#1052)
+- README: repoint the OSC badge to hosted Open Live (#1058)
+
+---
+
+## [0.7.0] - 2026-10-08
+
+### Added
+- Vision Mixer: stinger transitions — classic, track matte and mask only — with a clip library, cue and take (#1010)
+- Live Recorder: a new recorder block, `builtin.liverecorder`, where a quiet track holds nothing up (#1034)
+- Media: download a file from a URL into the media library, and stream uploads with progress (#1043)
+- Vision Mixer: change input labels while the flow runs (#1014)
+
+### Fixed
+- Vision Mixer: adapt GPU inputs to any pixel format, converting only while needed (#1033)
+- Vision Mixer: multiview tally follows a cut on the same frame (#1009)
+- Vision Mixer: the PGM compositor no longer waits on the multiview to allocate (CPU) (#1029)
+- Vision Mixer: key overlay registries by flow and block id (#1015)
+- Vision Mixer: a restarted border frame is due on the mixer's next output, and no border underlay restart holds a source while the flow stops (#1031, #1038)
+- WHIP Input: give a POST's session back on every error path (#987)
+- WHIP Input: flush a released slot's `appsrc` so a new session gets none of the old one's frames (#1028)
+- WHEP player: recover from a brief ICE drop and end the session on an early Disconnect (#1047)
+- Media Player: hold typefind until a start from READY has returned (#996)
+- Pipeline: drop sink QoS events with `Handled`, not `Drop` (#1011)
+- GStreamer: restore a streaming thread's priority when it leaves the flow (#1046)
+- Windows: give blocks a media path without the verbatim `\\?\` prefix, so the Recorder can write files (#1045)
+- Frontend: draw cables for links without a pad name (#1035)
+- Docker: install `gsettings-desktop-schemas` explicitly (#1048)
+
+### Performance
+- Vision Mixer: run idle FX slots in passthrough (#1007)
+- Vision Mixer: static border underlays, no frame for unconfigured borders (#1005)
+- Vision Mixer: stop re-uploading an unchanged overlay, cap meter redraws at 4 fps (#1004)
+- Vision Mixer: meter audio without a queue thread or a sink (#1006)
+- Mixer: stop bus mixers re-querying latency while a channel is unfed (#1003)
+
+### CI
+- Run every macOS/Windows test binary with `--no-fail-fast` (#1016)
+- Tests: stop waiting out fixed windows the tests do not need, and stabilise the mixer, vision mixer, recorder and Monitor queue tests (#995, #1000, #1008, #1012, #1018, #1026, #1027, #1039, #1041)
+
+### Documentation
+- Catch up with the code, and add `AGENTS.md` (#1019)
+
+---
+
+## [0.7.0-alpha2] - 2026-10-05
+
+### Fixed
+- WHIP Input: link a session pad only after its branch is PLAYING (#976)
+- WHIP Input: release only a slot the releasing session still holds (#972)
+- WHIP Input: judge a seat's audio and video separately (#983)
+- WHEP Output: re-adapt the video input when its caps change (#985)
+- Media Player: start the internal pipeline on the flow's clock (#984)
+- Media Player: stop a burst of jumps and pauses deadlocking the player (#986)
+- Mixer: stop group buses stacking the block latency on main (#971)
+- Audio Encoder: refuse an out-of-range bitrate instead of panicking (#982)
+- Thumbnail: adapt the thumbnail tap to CUDA memory on its tee (#973)
+- Docker: keep the CEF cache across a strom-full restart (#979)
+
+### Changed
+- Frontend: use the shared `strom-types` API types instead of local copies (#915)
+- Build: Rust 1.98.1 and cargo-zigbuild 0.23.4 (#941)
+
+### CI
+- Stop compiling the tree three times on macOS/Windows PRs; drop NVML on macOS (#990)
+- sccache: probe a write in the preflight, add a concurrency group (#989)
+- Pass gstcefsrc build inputs to the shell through env (#980)
+- Tests: run the GPU vision mixer GL tests on Linux CI, guard an empty EFP `data_stream_ids`, and stabilise the WHIP watchdog, mixer rewind, DSK and media player bridge tests (#975, #977, #978, #981, #988, #991)
+
+---
+
+## [0.7.0-alpha1] - 2026-10-02
+
+### Added
+- HTML Input: a block that renders a web page as a video (and audio) source, with remote control of the page over DevTools (#879)
+- Media Player: play live streams, extra tracks and URLs (#945)
+- Auth: sign the login cookie so logins survive a restart (#947)
+
+### Changed
+- Audio Mixer and Live Audio Router: resample every input to one configurable sample rate, 48 kHz by default (#946)
+- GStreamer: decide video input adapters in one place, and write down the block contract (#951)
+
+### Fixed
+- WHIP Input: consolidate the fixes from #759, #893, #787, #901 and #943 (#957)
+- WHIP Input: judge a session by the media it produces, not what arrives (#756)
+- WHIP Input: null a session bin `whipserversrc` removes mid-teardown (#763)
+- WHEP Output: unhide player audio controls; expose `Location` cross-origin (#811)
+- Vision Mixer: accept CUDA-memory inputs on the GPU backend (#948)
+- Vision Mixer: keep an Auto-format input on formats `videocrop` takes (#925)
+- Vision Mixer: keep a source's new shape when it changes size (#894)
+- GStreamer: keep NVDEC frames on the GPU into a GL input (#952)
+- Mixers: stop a late first input rewinding a live aggregator (#895)
+- Mixer: stop the monitor bus stacking the block latency (#920)
+- Mixer: clamp negative counts and live knee writes (#904)
+- Media Player: build file URIs that work on Windows (#959)
+- Media Player: drop a buffer with no PTS at the bridge (#961)
+- Auth: accept a percent-encoded `?auth_token=` (#908)
+- Frontend: fix two request-pad bugs in the graph (#911)
+
+### Performance
+- WHEP Output: convert a video input once, not once per viewer (#949)
+
+### Tests
+- Make backend unit tests guard real code, replace demonstration tests with guards on the real blocks, and consolidate the integration tests (#905, #907, #909, #910, #912)
+- GL: fail instead of skipping when the GPU mixer breaks (#917, #954)
+- Stabilise the AES67, live audio router and vision mixer tests, and run the two SRT integration tests on Windows again (#923, #929, #950, #958)
+
+### Documentation
+- Make the PR template ask for claims and their evidence (#853)
+- Use `--locked` when installing trunk (#940)
+
+---
+
+## [0.6.11] - 2026-09-29
+
+### Added
+- Ports: a port pool — reserve port numbers from a Strom-administered set (#852, #890)
+- Logging: optional structured event logging and a JSON stdout format (#789)
+- GStreamer: give pipeline threads a macOS QoS class so they run on P cores (#723)
+- Live Audio Router: output bus headroom and a ceiling (#795)
+- Stats: WHIP Input jitterbuffer stats per seat (#793)
+- Frontend: show RTP statistics for any block that reports them (#857)
+- Clocks: point to the chrony setup script when the clock is poorly disciplined (#888)
+- Live Audio Router: warn when an input's negotiated channels differ from its declaration (#889)
+
+### Changed
+- Outputs: fail the flow with the block's reason when it refuses an input (#869)
+- RTMP Output: refuse H.264 in a profile RTMP receivers reject (#871)
+- Video Encoder: default to the codec's 8-bit 4:2:0 profile (#850)
+
+### Fixed
+- MPEG-TS/SRT Input: relink an output when the demuxer replaces its pad (#877)
+- Pipeline: bound the `set_state(NULL)` join in stop and drop (#874)
+- Properties: read enum properties on elements and pads as their nick (#875)
+- Live Audio Router: show the bus its consumer's format before input (#881)
+- Vision Mixer: reject a PiP zone whose sources exceed its capacity (#808)
+- Frontend: show units and a generic heading in the block statistics panel (#882)
+- Video Encoder: close out the bitrate overflow panic and the unchecked preset/rate-control properties #821 left, and clamp derived values instead of refusing them (#769, #876)
+
+### Performance
+- Video Format: thread the scaling step, so a resize to or from 4K no longer runs on one core (#731)
+
+### CI
+- Windows: put GStreamer's DLLs ahead of Git's in the test PATH (#892)
+- Stop Static JS Tests re-running on every label event (#858)
+- Dependencies: security updates only from Dependabot, monthly otherwise; group cargo patch bumps, excluding GStreamer; drop the unused tower-http `fs` feature (#859, #860, #866, #891)
+- Tests: stabilise the mach port, `run_with_deadline` and live audio router tests (#870, #873, #878)
+
+### Documentation
+- The output block input convention (#867)
+- How quiet draft PRs are handled (#872)
+
+---
+
+## [0.6.10] - 2026-09-22
+
+### Added
+- Blocks: WHIP/WHEP — per-block ICE transport policy (#832)
+- Monitor: per-thread CPU sampling on macOS via mach `thread_info` (#722)
+- Tools: a probe for how a host bridges GPU video memory (#843)
+
+### Fixed
+- Device Source: let the capture front negotiate GL memory, so a GLMemory-only `avfvideosrc` no longer stalls macOS camera capture to ~1 fps (#837, #842)
+- GStreamer: download GL memory where a consumer cannot take it (#802)
+- Vision Mixer: keep per-pixel alpha on keyed pads when `output_format` cannot carry alpha (#748)
+- Video Encoder: reject out-of-range client properties instead of panicking (#769, #821)
+- Config: map every `STROM_*` environment variable explicitly (#831)
+- Docker: pin the patched decklink plugin by digest (#836)
+
+### CI
+- Windows: fail the job on a failing first command, and install every plugin (#838)
+
+### Documentation
+- Catch up with 0.6.9 — RTMP output, and the MCP server that is gone (#830)
+- Agent: make triage and review look for what is already open (#841)
+
+---
+
+## [0.6.9] - 2026-09-16
+
+### Added
+- Blocks: `builtin.rtmp_output` — publish a flow to an RTMP endpoint (#827)
+- Blocks: `builtin.audioenc`, an audio encoder block (#744)
+- Blocks: live audio router on synchronising buses, with per-sample crosspoint fades (#740)
+- EFP over SRT: reach EFP's embedded-data channel from a flow, and carry embedded data end to end with per-track stream routing (#700, #778)
+- WHIP/WHEP Input: make `drop-on-latency` configurable (#791)
+
+### Changed
+- MCP: drop the stdio MCP server and the dead demo script — the HTTP endpoint is the supported transport (#765)
+- Flow: warn when a block starts with partially wired inputs (#777)
+
+### Performance
+- macOS: let the platform choose its own convert mode, and thread the conversion (#726)
+
+### Fixed
+- WHIP: let a rejoining client take over a dead session's slot (#753)
+- WHIP: keep a slot's audio format stable across sessions (#758)
+- WHIP: detect a dropped ingest sooner and retry with backoff (#754)
+- WHIP: stop slots without a publisher holding the pipeline out of PLAYING (#749)
+- WHIP: evaluate the inactivity watchdog per poll tick, not per timeout (#752)
+- Recorder: end a track that stops so the rest of the recording continues (#757)
+- Recorder: lock the `ts_passthrough` multifilesink until its input carries data (#824)
+- Recorder: stop an input with no data holding the pipeline out of PLAYING (#750)
+- RTP: disable header extension aggregation on every depayloader (#721)
+- Vision Mixer: stop overlay timer threads on every teardown path (#784)
+- Vision Mixer: join overlay timer threads before the process exits (#746)
+- Compositor editor: undo the optimistic take swap when the request fails (#807)
+- Compositor: honour `force_live` on the CPU mixer path (#745)
+- Bus: remove exactly as many bus signal watches as were added (#788)
+- Pipeline: check property values against the spec instead of panicking (#724)
+- API: stop discarding links written with a bare element id (#725)
+- MCP: make the HTTP endpoint usable and correct, with tests (#766)
+- Version: report Kubernetes pods as containerised (#816)
+- macOS: keep the headless server out of App Nap (#735)
+- CEF: give it a per-instance cache directory on native runs (#671)
+- Build: accept git provenance as Docker build args (#800)
+
+### CI
+- Build macOS and Windows on main, and on labelled pull requests (#768)
+- Run the frontend's own tests (#826)
+- Stop the FX wipe test failing on a slow runner (#825)
+- Serialize `test_from_figment_cli_args_override` (#760)
+
+### Documentation
+- Vision Mixer: producer switching guide for the HTTP API (#798)
+- Hardware requirements and sizing doc (WIP) (#736)
+- Note publishing to YouTube Live and Twitch as an idea (#776)
+- WHIP: drop the stale `=true` from the `drop-on-latency` comment (#829)
+- Agent: move role, budget, priority order and review reasoning into the repo, and tighten the PR and onward-message rules (#751, #761, #773, #774, #775, #779, #780, #781, #801)
+
+### Dependencies
+- Bump cairo-rs, rust-embed, sysinfo, serial_test, mdns-sd, thiserror and libc (#696, #698, #732, #734, #818, #819, #820)
+
+---
+
+## [0.6.8] - 2026-09-01
+
+### Fixed
+- Env: a set-but-empty Strom variable means unset, not empty (#738)
+
+### Documentation
+- Agent: move the review-bot protocol into the repo, with two checks in code (#728)
+- Agent: scope `class=` to fix markers, so its absence stops being a finding (#730)
+
+---
+
+## [0.6.7] - 2026-08-27
+
+### Added
+- AES67 Output: expose the RTP payload type as a block property (#677)
+- WHIP/WHEP: expose `do-retransmission` as a block property (#663)
+- WHIP: add a `jitterbuffer_latency_ms` property to prevent stalls on session start (#665)
+
+### Fixed
+- State: one teardown path for every way a flow goes away (#715)
+- WHIP: stop a session's inactivity watchdog when the session ends (#720)
+- WHIP: ask the publisher for a keyframe when video does not start (#693)
+- WebRTC: refuse to build WHIP/WHEP blocks when ICE is unavailable (#689)
+- WHEP: download GL-memory video before it reaches `whepserversink` (#687)
+- WHEP: quieten and escape the unregistered-endpoint log lines (#713)
+- MPEG-TS over SRT: stop `srtsink` replaying a stale PAT/PMT to every caller (#712)
+- Pipeline: fail `start()` when the pipeline cannot reach PLAYING (#705)
+- Recorder: request `splitmuxsink` pads for connected tracks only (#676)
+- Recorder: add a queue per leg between parser and `splitmuxsink` (#675)
+- API: return a JSON 404 for unmatched `/api/*` paths (#692, #695)
+- API: honour the client-supplied flow id on `POST /api/flows` (#681)
+- macOS: run a Cocoa run loop in headless mode so CEF can initialise (#669)
+- macOS: install libnice-gstreamer so `webrtcbin` has ICE (#686)
+- Frontend: pin ambiguous float literals to f32 for the new rustc lint (#664)
+- Scripts: make the pre-commit hook match the checks CI actually runs (#718)
+
+### CI
+- Run the tests that were silently skipping, and make platform builds selectable (#678)
+- macOS: raise the job timeout from 30 to 45 minutes (#688)
+
+### Documentation
+- Correct the X11/Docker-only claim for HTML rendering on macOS (#670)
+
+### Dependencies
+- Bump gstreamer and gstreamer-video to 0.25.3 together, plus gst-plugin-rtp, eframe, gio, bcrypt, uuid, http-body-util and quinn-proto (#657, #658, #659, #660, #662, #697, #699, #704)
+
+---
+
+## [0.6.6] - 2026-06-26
+
+### Added
+- TAMS Output block with OSC PAT/SAT authentication (#647)
+
+### CI
+- Make the sccache cache non-blocking via a backend preflight (#654)
+- Point the sccache cache at the olivedev MinIO instance (#653)
+
+### Documentation
+- Document the 0.6.3–0.6.5 releases (#641)
+
+### Dependencies
+- Bump uuid, thread-priority, rustls, time, sysinfo, chrono, tower-http and egui_extras (#642, #643, #644, #645, #646, #648, #649, #650, #651, #652)
+
+---
+
 ## [0.6.5] - 2026-06-12
 
 ### Added
@@ -15,6 +599,9 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ### Fixed
 - Vision Mixer: glitch, roll and punch transitions left driver-dependent residual artifacts after completion — transition envelopes now settle to an exact identity pass (#639)
 - Frontend: keep `wgpu` out of the WASM build after the eframe 0.34.2 default-feature regression (#639)
+
+### Documentation
+- README: link to the hosted Open Live platform (#638)
 
 ---
 
@@ -109,6 +696,10 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - SRT: don't synthesize a phantom caller on an idle listener (#585)
 - Properties: coerce int/uint values for `gdouble`/`gfloat` properties (#586)
 - Build: isolate the WASM target dir to avoid a cargo lock deadlock (#591)
+- Tests: shrink the volume-ramp buffer size to stabilise mid-fade samples (#581)
+
+### CI
+- Raise the Check (Linux) timeout from 15 to 25 minutes (#584)
 
 ### Performance
 - Skip absent elements in block property read-back (#601)
@@ -117,7 +708,8 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - Add an operator-facing Vision Mixer user guide (#593)
 
 ### Dependencies
-- Bump reqwest (#597), garde (#596), serde_json (#598), mdns-sd (#599), gstreamer-controller (#574), tower-http (#575), egui_extras (#576), gst-plugin-webrtc (#573), rand (#572)
+- Bump reqwest (#597), garde (#596), serde_json (#598), mdns-sd (#599), gstreamer-controller (#574), tower-http (#575), egui_extras (#576), gst-plugin-webrtc (#573), rand (#572), mdns-sd (#577)
+- `cargo update` patch bumps across the tree (#580)
 
 ---
 
@@ -139,6 +731,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - Audio Mixer: smooth volume/mute via GstController (anti-zipper, anti-click) and honor `ramp_ms` on mute toggles with a cancel-guard (#539, #540)
 - Patched DeckLink plugin with synchronized capture group support (#554)
 - chrony NTP install script and runbook (#547)
+- DeckLink Input: expose `video-format` and `drop-no-signal-frames`; EFP over SRT: apply the Opus defaults and scale bitrate by channel count; DeckLink probe tooling (#541)
 
 ### Changed
 - Merge per-media DeckLink blocks into a single Input/Output block (#546)
@@ -154,6 +747,12 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - Vision mixer: use GPU-aware videoconvert in the CPU pipeline (#534)
 - NVIDIA setup: apply cgroupfs + dev-char workarounds for the NVML cgroup-reload bug (#536)
 - Buffer age: show external pad label instead of internal "sink" (#535)
+
+### CI
+- Cache and verify the Zig tarball, switch to a mirror, install cargo-zigbuild from a prebuilt binary (#550)
+
+### Documentation
+- chrony NTP sync quality notes and a generic `[CLIENT]` log tag (#533)
 
 ### Dependencies
 - Bump sysinfo (#559), tower-http (#561), gst-plugin-inter (#560), gst-plugin-audiofx (#558), gstreamer-app (#557), utoipa (#542), egui (#545), tokio (#544), rustls (#543)
@@ -190,6 +789,10 @@ All notable changes to the Strom GStreamer Flow Engine project.
 
 ### Fixed
 - Unblock preroll on mpegtssrt output (`async=false`) (#504)
+- CEF: interim gstcefsrc downgrades to work around the MemoryInfra SIGILL, superseded by the shim in #508 (#505, #506, #507)
+
+### Dependencies
+- Bump rustls-webpki to 0.103.12 (#514)
 
 ---
 

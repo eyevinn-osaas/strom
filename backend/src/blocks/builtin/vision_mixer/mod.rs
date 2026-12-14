@@ -18,8 +18,11 @@
 //! ```
 //!
 //! Distribution output: `dist_comp → capsfilter_dist → [pgm_out]`
-//! Multiview output: `mv_comp → gldownload_mv → videoconvert_pre_cairo → cairooverlay → capsfilter_mv → [multiview_out]`
+//! Multiview output: `mv_comp → capsfilter_mv → [multiview_out]`
+//!
+//! Both outputs carry GL memory; each consumer adapts its own input.
 
+pub(crate) mod activity;
 mod builder;
 mod definition;
 mod elements;
@@ -29,8 +32,13 @@ pub mod overlay;
 pub(crate) mod properties;
 #[cfg(test)]
 mod tests;
+pub(crate) mod underlays;
+
+/// Block definition id.
+pub const BLOCK_ID: &str = "builtin.vision_mixer";
 
 // Public API
 pub use builder::VisionMixerBuilder;
 pub use definition::get_blocks;
 pub use overlay::VisionMixerOverlayState;
+pub use properties::apply_live_label;

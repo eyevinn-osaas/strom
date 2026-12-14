@@ -1,7 +1,8 @@
 //! EFP over SRT input block builder.
 //!
 //! This block receives an SRT stream carrying EFP (Elastic Frame Protocol) and demuxes
-//! it into separate video and audio output pads.
+//! it into separate video and audio output pads, plus optional embedded-data
+//! outputs carrying efpdemux's `embedded_%u` pads (default: 0 data tracks).
 //!
 //! Pipeline structure (decode=true, default):
 //! ```text
@@ -22,6 +23,7 @@
 //! No videoconvert is inserted in the decoded video path to preserve GPU memory
 //! (e.g. CUDAMemory from nvh264dec) for downstream elements.
 
+use crate::blocks::builtin::efpsrt::track_count;
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::events::EventBroadcaster;
 use gstreamer as gst;
@@ -29,8 +31,68 @@ use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use strom_types::srt_relay::redact_srt_uri;
 use strom_types::{block::*, element::ElementPadRef, FlowId, PropertyValue, *};
 use tracing::{debug, error, warn};
+
+/// Block definition id; also selects the block's role on the SRT relay.
+const BLOCK_DEFINITION_ID: &str = "builtin.efpsrt_input";
+
+/// Caps name of `efpdemux`'s embedded-data src pad.
+const EFP_EMBEDDED_CAPS_NAME: &str = "application/x-efp-embedded";
+
+/// Parse the `data_stream_ids` property into one entry per data track.
+///
+/// `None` means "whichever embedded pad arrives next", which is how every data
+/// track behaved before this property existed and is still the default. A
+/// stream ID pins a track to one sender stream, so `data_out_0` means the same
+/// thing on every run.
+///
+/// An empty value gives every track `None`. Otherwise the list must name one
+/// stream per track, so a short list cannot silently leave later tracks
+/// unpinned when the operator meant to pin them all.
+fn parse_data_stream_ids(
+    value: Option<&str>,
+    num_data_tracks: usize,
+) -> Result<Vec<Option<u8>>, BlockBuildError> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(vec![None; num_data_tracks]);
+    };
+
+    let mut ids = Vec::new();
+    for field in value.split(',') {
+        let field = field.trim();
+        let id = field.parse::<u8>().map_err(|_| {
+            BlockBuildError::InvalidProperty(format!(
+                "data_stream_ids: '{}' is not an EFP stream ID (0-255)",
+                field
+            ))
+        })?;
+        if id == 0 {
+            return Err(BlockBuildError::InvalidProperty(
+                "data_stream_ids: stream 0 is reserved and never carries media".to_string(),
+            ));
+        }
+        if ids.contains(&Some(id)) {
+            return Err(BlockBuildError::InvalidProperty(format!(
+                "data_stream_ids: stream {} is listed twice; one pad cannot feed two outputs",
+                id
+            )));
+        }
+        ids.push(Some(id));
+    }
+
+    if ids.len() != num_data_tracks {
+        return Err(BlockBuildError::InvalidProperty(format!(
+            "data_stream_ids lists {} stream(s) but num_data_tracks is {}; \
+             list one stream per track, or leave it empty to fill them in arrival order",
+            ids.len(),
+            num_data_tracks
+        )));
+    }
+
+    Ok(ids)
+}
 
 /// EFP/SRT Input block builder.
 pub struct EfpSrtInputBuilder;
@@ -40,23 +102,11 @@ impl BlockBuilder for EfpSrtInputBuilder {
         &self,
         properties: &HashMap<String, PropertyValue>,
     ) -> Option<ExternalPads> {
-        let num_video_tracks = properties
-            .get("num_video_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_video_tracks = track_count(properties, "num_video_tracks").unwrap_or(1);
 
-        let num_audio_tracks = properties
-            .get("num_audio_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_audio_tracks = track_count(properties, "num_audio_tracks").unwrap_or(1);
+
+        let num_data_tracks = track_count(properties, "num_data_tracks").unwrap_or(0);
 
         let mut outputs = Vec::new();
 
@@ -88,6 +138,16 @@ impl BlockBuilder for EfpSrtInputBuilder {
             });
         }
 
+        for i in 0..num_data_tracks {
+            outputs.push(ExternalPad {
+                label: Some(format!("D{}", i)),
+                name: format!("data_out_{}", i),
+                media_type: MediaType::Generic,
+                internal_element_id: format!("data_output_{}", i),
+                internal_pad_name: "src".to_string(),
+            });
+        }
+
         Some(ExternalPads {
             inputs: vec![],
             outputs,
@@ -98,7 +158,7 @@ impl BlockBuilder for EfpSrtInputBuilder {
         &self,
         instance_id: &str,
         properties: &HashMap<String, PropertyValue>,
-        _ctx: &BlockBuildContext,
+        ctx: &BlockBuildContext,
     ) -> Result<BlockBuildResult, BlockBuildError> {
         let decode = properties
             .get("decode")
@@ -120,6 +180,9 @@ impl BlockBuilder for EfpSrtInputBuilder {
                 _ => None,
             })
             .unwrap_or_else(|| DEFAULT_SRT_INPUT_URI.to_string());
+        super::srt_uri_check::check_srt_uri_query("srt_uri", &srt_uri)?;
+        // `srt+relay://<id>` dials out to the configured SRT relay.
+        let srt_uri = ctx.resolve_srt_uri(instance_id, &srt_uri, BLOCK_DEFINITION_ID)?;
 
         let latency = properties
             .get("latency")
@@ -162,23 +225,11 @@ impl BlockBuilder for EfpSrtInputBuilder {
             )));
         }
 
-        let num_video_tracks = properties
-            .get("num_video_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_video_tracks = track_count(properties, "num_video_tracks").unwrap_or(1);
 
-        let num_audio_tracks = properties
-            .get("num_audio_tracks")
-            .and_then(|v| match v {
-                PropertyValue::UInt(u) => Some(*u as usize),
-                PropertyValue::Int(i) => Some(*i as usize),
-                _ => None,
-            })
-            .unwrap_or(1);
+        let num_audio_tracks = track_count(properties, "num_audio_tracks").unwrap_or(1);
+
+        let num_data_tracks = track_count(properties, "num_data_tracks").unwrap_or(0);
 
         // Create srtsrc
         let src_id = format!("{}:srtsrc", instance_id);
@@ -228,7 +279,7 @@ impl BlockBuilder for EfpSrtInputBuilder {
 
         debug!(
             "SRT source configured: uri={}, latency={}ms, keep-listening={}, auto-reconnect={}, wait-for-connection={}",
-            srt_uri, latency, keep_listening, auto_reconnect, wait_for_connection
+            redact_srt_uri(&srt_uri), latency, keep_listening, auto_reconnect, wait_for_connection
         );
 
         // Always use efpdemux directly. In decode mode, explicit decoder elements
@@ -294,6 +345,32 @@ impl BlockBuilder for EfpSrtInputBuilder {
             elements.push((element_id, identity));
         }
 
+        // Create embedded-data output identity elements, one per data track.
+        // efpdemux publishes one `embedded_<stream-id>` pad per EFP stream that
+        // carries data. A track with a configured stream ID takes that stream's
+        // pad; the rest are filled in arrival order, the way audio outputs are.
+        let data_stream_ids = parse_data_stream_ids(
+            properties.get("data_stream_ids").and_then(|v| match v {
+                PropertyValue::String(s) => Some(s.as_str()),
+                _ => None,
+            }),
+            num_data_tracks,
+        )?;
+
+        let mut data_guards = Vec::new();
+        for (i, stream_id) in data_stream_ids.iter().enumerate() {
+            let element_id = format!("{}:data_output_{}", instance_id, i);
+            let identity = gst::ElementFactory::make("identity")
+                .name(&element_id)
+                .build()
+                .map_err(|e| {
+                    BlockBuildError::ElementCreation(format!("data identity {}: {}", i, e))
+                })?;
+            let guard = Arc::new(AtomicBool::new(false));
+            data_guards.push((identity.downgrade(), guard, *stream_id));
+            elements.push((element_id, identity));
+        }
+
         // Setup dynamic pad linking on efpdemux pad-added.
         // - decode mode: video via h264parse + decoder, audio via opusdec + audioconvert + audioresample.
         // - passthrough mode: video via h264parse, audio linked directly.
@@ -325,6 +402,10 @@ impl BlockBuilder for EfpSrtInputBuilder {
             let is_audio = caps_name
                 .as_ref()
                 .map(|n| n.starts_with("audio/"))
+                .unwrap_or(false);
+            let is_data = caps_name
+                .as_deref()
+                .map(|n| n == EFP_EMBEDDED_CAPS_NAME)
                 .unwrap_or(false);
 
             debug!(
@@ -424,6 +505,74 @@ impl BlockBuilder for EfpSrtInputBuilder {
                 }
                 warn!(
                     "EFPSRT Input {}: No available audio output for pad {}",
+                    instance_id_clone, pad_name
+                );
+            } else if is_data {
+                // Embedded data is opaque bytes — nothing to parse or decode in
+                // either mode, so it is always linked straight through.
+                //
+                // gst-plugin-efp v0.4.0 puts the sender's stream ID on these
+                // caps. A track configured for that stream takes the pad;
+                // otherwise the first unconfigured track does, so a flow that
+                // never set data_stream_ids behaves as it did before.
+                let pad_stream_id = caps
+                    .as_ref()
+                    .and_then(|c| c.structure(0))
+                    .and_then(|s| s.get::<i32>("stream-id").ok())
+                    .and_then(|id| u8::try_from(id).ok());
+
+                let matches_pad = |configured: Option<u8>| match (configured, pad_stream_id) {
+                    (Some(want), Some(got)) => want == got,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+
+                // Pinned tracks first, so an unpinned track cannot swallow a pad
+                // another track was configured to receive.
+                let ordered = data_guards
+                    .iter()
+                    .filter(|(_, _, configured)| configured.is_some())
+                    .chain(
+                        data_guards
+                            .iter()
+                            .filter(|(_, _, configured)| configured.is_none()),
+                    );
+
+                for (weak_identity, guard, configured) in ordered {
+                    if !matches_pad(*configured) {
+                        continue;
+                    }
+                    if guard.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
+
+                    if let Some(identity) = weak_identity.upgrade() {
+                        let sink_pad = match identity.static_pad("sink") {
+                            Some(p) => p,
+                            None => {
+                                guard.store(false, Ordering::SeqCst);
+                                continue;
+                            }
+                        };
+                        if let Err(e) = pad.link(&sink_pad) {
+                            error!(
+                                "EFPSRT Input {}: Failed to link embedded-data pad {}: {:?}",
+                                instance_id_clone, pad_name, e
+                            );
+                            guard.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                        debug!(
+                            "EFPSRT Input {}: Linked embedded-data pad {} -> {}",
+                            instance_id_clone,
+                            pad_name,
+                            identity.name()
+                        );
+                        return;
+                    }
+                }
+                warn!(
+                    "EFPSRT Input {}: No available data output for pad {}",
                     instance_id_clone, pad_name
                 );
             } else {
@@ -752,7 +901,7 @@ pub fn get_blocks() -> Vec<BlockDefinition> {
 /// Get EFP/SRT Input block definition (metadata only).
 fn efpsrt_input_definition() -> BlockDefinition {
     BlockDefinition {
-        id: "builtin.efpsrt_input".to_string(),
+        id: BLOCK_DEFINITION_ID.to_string(),
         name: "EFP/SRT Input".to_string(),
         description: "Receives an SRT stream carrying EFP (Elastic Frame Protocol) and demuxes it into separate video and audio outputs. Supports decode (default) and passthrough modes.".to_string(),
         category: "Inputs".to_string(),
@@ -770,6 +919,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "num_audio_tracks".to_string(),
@@ -784,10 +934,42 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
-            },            ExposedProperty {
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: "num_data_tracks".to_string(),
+                label: "Number of Data Tracks".to_string(),
+                description: "Number of EFP embedded-data output tracks (default: 0). Each track is an output pad carrying one sender stream's embedded data. By default the pads are filled in arrival order; set 'data_stream_ids' to pin each track to a stream instead.".to_string(),
+                property_type: PropertyType::UInt,
+                default_value: Some(PropertyValue::UInt(0)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "num_data_tracks".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
+                name: "data_stream_ids".to_string(),
+                label: "Data Track Stream IDs".to_string(),
+                description: "Which EFP stream feeds each data track, as a comma-separated list with one entry per track (e.g. '2,1'). Empty (default) fills the tracks in arrival order, so which sender stream reaches 'data_out_0' can differ between runs. Stream IDs are assigned by the sender from 1 in pad order, so a sender with one video and one audio track uses 1 for video and 2 for audio. Stream 0 is reserved.".to_string(),
+                property_type: PropertyType::String,
+                default_value: Some(PropertyValue::String(String::new())),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "data_stream_ids".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: None,
+            },
+            ExposedProperty {
                 name: "srt_uri".to_string(),
                 label: "SRT URI".to_string(),
-                description: "SRT URI (e.g., 'srt://:4000?mode=listener' or 'srt://192.0.2.1:4000?mode=caller')".to_string(),
+                description: "SRT URI, e.g. 'srt://:4000?mode=listener', 'srt://192.0.2.1:4000?mode=caller', or 'srt+relay://<id>' to receive via the SRT relay".to_string(),
                 property_type: PropertyType::String,
                 default_value: Some(PropertyValue::String(
                     DEFAULT_SRT_INPUT_URI.to_string(),
@@ -799,6 +981,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "latency".to_string(),
@@ -813,6 +996,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "wait_for_connection".to_string(),
@@ -827,6 +1011,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "auto_reconnect".to_string(),
@@ -841,6 +1026,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "keep_listening".to_string(),
@@ -855,6 +1041,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "decode".to_string(),
@@ -869,6 +1056,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "bucket_timeout".to_string(),
@@ -883,6 +1071,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "hol_timeout".to_string(),
@@ -897,6 +1086,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "normalize_segment".to_string(),
@@ -911,14 +1101,17 @@ fn efpsrt_input_definition() -> BlockDefinition {
                         EnumValue {
                             value: "auto".to_string(),
                             label: Some("Auto (based on pipeline clock)".to_string()),
+                            visible_when: None,
                         },
                         EnumValue {
                             value: "always".to_string(),
                             label: Some("Always normalize".to_string()),
+                            visible_when: None,
                         },
                         EnumValue {
                             value: "never".to_string(),
                             label: Some("Never (preserve absolute PTS)".to_string()),
+                            visible_when: None,
                         },
                     ],
                 },
@@ -930,6 +1123,7 @@ fn efpsrt_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {
@@ -966,15 +1160,15 @@ mod tests {
     use super::*;
     use gstreamer as gst;
 
+    /// Initialise GStreamer and register the EFP plugin. efpdemux is a Rust
+    /// plugin linked into Strom, not installed system-wide; main.rs registers
+    /// it at startup, so the lib test binary has to do the same.
     fn init_gst() {
-        let _ = gst::init();
-    }
-
-    fn efpdemux_available() -> bool {
-        let registry = gst::Registry::get();
-        registry
-            .find_feature("efpdemux", gst::ElementFactory::static_type())
-            .is_some()
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            gst::init().expect("GStreamer init");
+            gst_plugin_efp::plugin_register_static().expect("register the EFP plugin");
+        });
     }
 
     fn build_with_normalize_segment(value: &str) -> Result<BlockBuildResult, BlockBuildError> {
@@ -996,43 +1190,83 @@ mod tests {
             .expect("block result must contain an efpdemux element")
     }
 
+    /// The demuxer's `normalize-segment` value as its enum nick. The property
+    /// is a GEnum, so `get::<i32>()` fails on it; read the nick instead.
+    fn demux_mode_nick(demux: &gst::Element) -> String {
+        let value = demux.property_value("normalize-segment");
+        let (_, enum_value) = gst::glib::EnumValue::from_value(&value)
+            .expect("normalize-segment must be an enum property");
+        enum_value.nick().to_string()
+    }
+
+    /// An empty or blank `data_stream_ids` means "fill the tracks in arrival
+    /// order", not a list with one unparsable entry. The build-level guard is
+    /// `input_block_builds_with_an_empty_data_stream_ids_list` in the EFP/SRT
+    /// round-trip test.
     #[test]
-    fn normalize_segment_never_is_applied_to_demux() {
-        init_gst();
-        if !efpdemux_available() {
-            eprintln!("efpdemux plugin not available — skipping");
-            return;
+    fn data_stream_ids_empty_or_blank_leaves_every_track_unpinned() {
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                parse_data_stream_ids(value, 2).expect("an empty list must parse"),
+                vec![None, None],
+                "data_stream_ids={:?}",
+                value
+            );
         }
-        let result = build_with_normalize_segment("never").expect("build should succeed");
-        let demux = find_demux(&result);
-        let mode: i32 = demux
-            .property_value("normalize-segment")
-            .get()
-            .unwrap_or(-1);
-        // Matches the enum ordering in gst-plugin-efp: Auto=0, Always=1, Never=2.
         assert_eq!(
-            mode, 2,
-            "normalize_segment=never must set demux property to Never"
+            parse_data_stream_ids(Some(""), 0).expect("an empty list must parse"),
+            Vec::<Option<u8>>::new()
         );
+    }
+
+    #[test]
+    fn data_stream_ids_pins_one_stream_per_track() {
+        assert_eq!(
+            parse_data_stream_ids(Some("3"), 1).expect("one stream for one track"),
+            vec![Some(3)]
+        );
+        assert_eq!(
+            parse_data_stream_ids(Some(" 5 , 7 "), 2).expect("whitespace around entries"),
+            vec![Some(5), Some(7)]
+        );
+    }
+
+    /// An empty entry inside a list is an error, not skipped. Two tracks, so
+    /// skipping it would leave a list of the right length and build.
+    #[test]
+    fn data_stream_ids_rejects_an_empty_entry() {
+        assert!(matches!(
+            parse_data_stream_ids(Some("1,,2"), 2),
+            Err(BlockBuildError::InvalidProperty(_))
+        ));
+    }
+
+    #[test]
+    fn normalize_segment_is_applied_to_demux() {
+        init_gst();
+        for mode in ["never", "always", "auto"] {
+            let result = build_with_normalize_segment(mode).expect("build should succeed");
+            assert_eq!(
+                demux_mode_nick(&find_demux(&result)),
+                mode,
+                "normalize_segment={} must reach the demuxer",
+                mode
+            );
+        }
     }
 
     #[test]
     fn normalize_segment_auto_is_default() {
         init_gst();
-        if !efpdemux_available() {
-            eprintln!("efpdemux plugin not available — skipping");
-            return;
-        }
         let ctx = BlockBuildContext::new(vec![], "all".to_string());
         let result = EfpSrtInputBuilder
             .build("test_instance", &HashMap::new(), &ctx)
             .expect("build should succeed with no properties");
-        let demux = find_demux(&result);
-        let mode: i32 = demux
-            .property_value("normalize-segment")
-            .get()
-            .unwrap_or(-1);
-        assert_eq!(mode, 0, "default normalize_segment must be Auto");
+        assert_eq!(
+            demux_mode_nick(&find_demux(&result)),
+            "auto",
+            "default normalize_segment must be Auto"
+        );
     }
 
     #[test]

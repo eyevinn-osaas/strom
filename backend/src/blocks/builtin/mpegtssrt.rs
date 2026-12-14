@@ -6,7 +6,7 @@
 //! Features:
 //! - Dynamic parser insertion for video (h264parse/h265parse with config-interval=1)
 //! - Dynamic audio chain: supports raw audio (encodes to AAC) and all encoded formats
-//! - Configurable inputs: 1 video input + 1-32 audio inputs (default: 1 audio)
+//! - Configurable inputs: video and audio track counts (default: 1 video, 1 audio)
 //! - Optimized for UDP streaming (alignment=7 on mpegtsmux)
 //! - SRT with auto-reconnect and configurable latency
 //!
@@ -29,14 +29,21 @@
 //! Audio (encoded) -> identity -> [dynamic: parser based on codec] -> mpegtsmux
 //! ```
 
+use super::refusal::{audio_refusal, refuse_input, video_refusal};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use strom_types::{block::*, element::ElementPadRef, PropertyValue, *};
+use strom_types::srt_relay::redact_srt_uri;
+use strom_types::{block::*, PropertyValue, *};
 use tracing::{debug, error, info, warn};
+
+/// Block definition id; also selects the block's role on the SRT relay.
+const BLOCK_DEFINITION_ID: &str = "builtin.mpegtssrt_output";
+
+const BLOCK_NAME: &str = "MPEG-TS/SRT Output";
 
 /// Remove `streamheader` from the caps leaving `pad`.
 ///
@@ -135,11 +142,10 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
                     format!("video_in_{}", i)
                 },
                 media_type: MediaType::Video,
-                internal_element_id: if num_video_tracks == 1 {
-                    "video_input".to_string()
-                } else {
-                    format!("video_input_{}", i)
-                },
+                internal_element_id: format!(
+                    "video_input{}",
+                    video_track_suffix(num_video_tracks, i)
+                ),
                 internal_pad_name: "sink".to_string(),
             });
         }
@@ -165,7 +171,7 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
         &self,
         instance_id: &str,
         properties: &HashMap<String, PropertyValue>,
-        _ctx: &BlockBuildContext,
+        ctx: &BlockBuildContext,
     ) -> Result<BlockBuildResult, BlockBuildError> {
         info!(
             "Building MPEG-TS/SRT Output block instance: {}",
@@ -180,6 +186,9 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
                 _ => None,
             })
             .unwrap_or_else(|| DEFAULT_SRT_OUTPUT_URI.to_string());
+        super::srt_uri_check::check_srt_uri_query("srt_uri", &srt_uri)?;
+        // `srt+relay://<id>` dials out to the configured SRT relay.
+        let srt_uri = ctx.resolve_srt_uri(instance_id, &srt_uri, BLOCK_DEFINITION_ID)?;
 
         // Get SRT latency
         let latency = properties
@@ -306,12 +315,12 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
         if has_auto_reconnect {
             info!(
                 "SRT sink configured: uri={}, latency={}ms, wait={}, auto-reconnect={}, sync={}, qos=true",
-                srt_uri, latency, wait_for_connection, auto_reconnect, sync
+                redact_srt_uri(&srt_uri), latency, wait_for_connection, auto_reconnect, sync
             );
         } else {
             info!(
                 "SRT sink configured: uri={}, latency={}ms, wait={}, sync={}, qos=true (auto-reconnect not available)",
-                srt_uri, latency, wait_for_connection, sync
+                redact_srt_uri(&srt_uri), latency, wait_for_connection, sync
             );
         }
 
@@ -339,14 +348,19 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
         // Get weak reference to mux BEFORE moving it into elements (for dynamic linking in pad probe)
         let mux_weak = mux.downgrade();
 
-        let mut elements = vec![(mux_id.clone(), mux), (sink_id.clone(), srtsink)];
+        let mut elements = vec![(mux_id.clone(), mux), (sink_id.clone(), srtsink.clone())];
 
-        // Create video input chain if requested
+        // Create one video input chain per track.
         // Video linking is DYNAMIC - we don't link to mpegtsmux at construction time.
         // Instead, we use a pad probe to detect the codec and insert the appropriate parser.
         // This prevents mpegtsmux's byte-stream requirement from propagating upstream.
-        if num_video_tracks > 0 {
-            let video_input_id = format!("{}:video_input", instance_id);
+        //
+        // The element names must match `get_external_pads`: a flow link to a
+        // video pad resolves to the element named there, and one that names a
+        // missing element waits in the pending links forever, with no error.
+        for i in 0..num_video_tracks {
+            let suffix = video_track_suffix(num_video_tracks, i);
+            let video_input_id = format!("{}:video_input{}", instance_id, suffix);
 
             let video_input = gst::ElementFactory::make("identity")
                 .name(&video_input_id)
@@ -360,188 +374,203 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
             let parser_inserted = Arc::new(AtomicBool::new(false));
 
             if let Some(src_pad) = video_input.static_pad("src") {
-                src_pad.add_probe(
-                    gst::PadProbeType::EVENT_DOWNSTREAM,
-                    move |pad, info| {
-                        // Only process CAPS events
-                        let event = match &info.data {
-                            Some(gst::PadProbeData::Event(event)) => event,
-                            _ => return gst::PadProbeReturn::Ok,
-                        };
+                src_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+                    // Only process CAPS events
+                    let event = match &info.data {
+                        Some(gst::PadProbeData::Event(event)) => event,
+                        _ => return gst::PadProbeReturn::Ok,
+                    };
 
-                        if event.type_() != gst::EventType::Caps {
-                            return gst::PadProbeReturn::Ok;
-                        }
+                    if event.type_() != gst::EventType::Caps {
+                        return gst::PadProbeReturn::Ok;
+                    }
 
-                        // Only insert parser once
-                        if parser_inserted.swap(true, Ordering::SeqCst) {
-                            return gst::PadProbeReturn::Ok;
-                        }
+                    // Only insert parser once
+                    if parser_inserted.swap(true, Ordering::SeqCst) {
+                        return gst::PadProbeReturn::Ok;
+                    }
 
-                        // Get the caps from the event
-                        let caps = match event.view() {
-                            gst::EventView::Caps(caps_event) => caps_event.caps().to_owned(),
-                            _ => return gst::PadProbeReturn::Ok,
-                        };
+                    // Get the caps from the event
+                    let caps = match event.view() {
+                        gst::EventView::Caps(caps_event) => caps_event.caps().to_owned(),
+                        _ => return gst::PadProbeReturn::Ok,
+                    };
 
-                        let structure = match caps.structure(0) {
-                            Some(s) => s,
-                            None => {
-                                error!("MPEGTSSRT {}: No structure in video caps", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let caps_name = structure.name().to_string();
-                        debug!(
-                            "MPEGTSSRT {}: Video caps detected: {}",
-                            instance_id_clone, caps_name
-                        );
-
-                        // Determine which parser to use based on codec
-                        let (parser_factory, parser_name) = if caps_name == "video/x-h264" {
-                            ("h264parse", "h264parse")
-                        } else if caps_name == "video/x-h265" {
-                            ("h265parse", "h265parse")
-                        } else {
-                            warn!(
-                                "MPEGTSSRT {}: Unsupported video codec: {} (only H.264 and H.265 supported)",
-                                instance_id_clone, caps_name
-                            );
-                            return gst::PadProbeReturn::Ok;
-                        };
-
-                        // Get the elements we need
-                        let mux = match mux_weak_clone.upgrade() {
-                            Some(m) => m,
-                            None => {
-                                error!("MPEGTSSRT {}: mux element no longer exists", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        // Get the pipeline (parent of mux)
-                        let pipeline = match mux.parent() {
-                            Some(p) => p,
-                            None => {
-                                error!("MPEGTSSRT {}: mux has no parent", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let bin = match pipeline.downcast::<gst::Bin>() {
-                            Ok(b) => b,
-                            Err(_) => {
-                                error!("MPEGTSSRT {}: parent is not a Bin", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        // Create the parser with config-interval=1 for SPS/PPS insertion
-                        let parser_element_name = format!("{}:video_parser", instance_id_clone);
-                        let parser = match gst::ElementFactory::make(parser_factory)
-                            .name(&parser_element_name)
-                            .property("config-interval", 1i32)
-                            .build()
-                        {
-                            Ok(p) => p,
-                            Err(e) => {
-                                error!(
-                                    "MPEGTSSRT {}: Failed to create {}: {}",
-                                    instance_id_clone, parser_factory, e
-                                );
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        info!(
-                            "MPEGTSSRT {}: Inserting {} with config-interval=1 for video stream",
-                            instance_id_clone, parser_name
-                        );
-
-                        // Add parser to bin
-                        if let Err(e) = bin.add(&parser) {
-                            error!("MPEGTSSRT {}: Failed to add parser to bin: {}", instance_id_clone, e);
-                            return gst::PadProbeReturn::Ok;
-                        }
-
-                        // Sync state with parent
-                        if let Err(e) = parser.sync_state_with_parent() {
-                            error!("MPEGTSSRT {}: Failed to sync parser state: {}", instance_id_clone, e);
-                            return gst::PadProbeReturn::Ok;
-                        }
-
-                        // Get pads
-                        let parser_sink = match parser.static_pad("sink") {
-                            Some(p) => p,
-                            None => {
-                                error!("MPEGTSSRT {}: Parser has no sink pad", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let parser_src = match parser.static_pad("src") {
-                            Some(p) => p,
-                            None => {
-                                error!("MPEGTSSRT {}: Parser has no src pad", instance_id_clone);
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        // Request a sink pad from mpegtsmux using the pad template
-                        // This lets mpegtsmux assign the appropriate PID automatically
-                        let pad_template = match mux.pad_template("sink_%d") {
-                            Some(t) => t,
-                            None => {
-                                error!(
-                                    "MPEGTSSRT {}: mpegtsmux has no sink_%d pad template",
-                                    instance_id_clone
-                                );
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        let mux_sink = match mux.request_pad(&pad_template, None, None) {
-                            Some(p) => p,
-                            None => {
-                                error!(
-                                    "MPEGTSSRT {}: Failed to request pad from mpegtsmux",
-                                    instance_id_clone
-                                );
-                                return gst::PadProbeReturn::Ok;
-                            }
-                        };
-
-                        // Link: identity src -> parser sink
-                        if let Err(e) = pad.link(&parser_sink) {
+                    let structure = match caps.structure(0) {
+                        Some(s) => s,
+                        None => {
                             error!(
-                                "MPEGTSSRT {}: Failed to link identity to parser: {:?}",
-                                instance_id_clone, e
+                                "MPEGTSSRT {}: No structure in video caps",
+                                instance_id_clone
                             );
                             return gst::PadProbeReturn::Ok;
                         }
+                    };
 
-                        // Link: parser src -> mpegtsmux sink
-                        if let Err(e) = parser_src.link(&mux_sink) {
+                    let caps_name = structure.name().to_string();
+                    debug!(
+                        "MPEGTSSRT {}: Video caps detected: {}",
+                        instance_id_clone, caps_name
+                    );
+
+                    // Determine which parser to use based on codec
+                    let (parser_factory, parser_name) = if caps_name == "video/x-h264" {
+                        ("h264parse", "h264parse")
+                    } else if caps_name == "video/x-h265" {
+                        ("h265parse", "h265parse")
+                    } else {
+                        if let Some(input) = pad.parent_element() {
+                            refuse_input(
+                                &input,
+                                &video_refusal(BLOCK_NAME, "H.264 or H.265", &caps_name),
+                            );
+                        }
+                        return gst::PadProbeReturn::Ok;
+                    };
+
+                    // Get the elements we need
+                    let mux = match mux_weak_clone.upgrade() {
+                        Some(m) => m,
+                        None => {
                             error!(
-                                "MPEGTSSRT {}: Failed to link parser to mux: {:?}",
-                                instance_id_clone, e
+                                "MPEGTSSRT {}: mux element no longer exists",
+                                instance_id_clone
                             );
                             return gst::PadProbeReturn::Ok;
                         }
+                    };
 
-                        info!(
-                            "MPEGTSSRT {}: Video chain linked: identity -> {} -> mpegtsmux ({})",
-                            instance_id_clone, parser_name, mux_sink.name()
+                    // Get the pipeline (parent of mux)
+                    let pipeline = match mux.parent() {
+                        Some(p) => p,
+                        None => {
+                            error!("MPEGTSSRT {}: mux has no parent", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    let bin = match pipeline.downcast::<gst::Bin>() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            error!("MPEGTSSRT {}: parent is not a Bin", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    // Create the parser with config-interval=1 for SPS/PPS insertion
+                    let parser_element_name =
+                        format!("{}:video_parser{}", instance_id_clone, suffix);
+                    let parser = match gst::ElementFactory::make(parser_factory)
+                        .name(&parser_element_name)
+                        .property("config-interval", 1i32)
+                        .build()
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            error!(
+                                "MPEGTSSRT {}: Failed to create {}: {}",
+                                instance_id_clone, parser_factory, e
+                            );
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    info!(
+                        "MPEGTSSRT {}: Inserting {} with config-interval=1 for video stream",
+                        instance_id_clone, parser_name
+                    );
+
+                    // Add parser to bin
+                    if let Err(e) = bin.add(&parser) {
+                        error!(
+                            "MPEGTSSRT {}: Failed to add parser to bin: {}",
+                            instance_id_clone, e
                         );
+                        return gst::PadProbeReturn::Ok;
+                    }
 
-                        gst::PadProbeReturn::Ok
-                    },
-                );
+                    // Sync state with parent
+                    if let Err(e) = parser.sync_state_with_parent() {
+                        error!(
+                            "MPEGTSSRT {}: Failed to sync parser state: {}",
+                            instance_id_clone, e
+                        );
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    // Get pads
+                    let parser_sink = match parser.static_pad("sink") {
+                        Some(p) => p,
+                        None => {
+                            error!("MPEGTSSRT {}: Parser has no sink pad", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    let parser_src = match parser.static_pad("src") {
+                        Some(p) => p,
+                        None => {
+                            error!("MPEGTSSRT {}: Parser has no src pad", instance_id_clone);
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    // Request a sink pad from mpegtsmux using the pad template
+                    // This lets mpegtsmux assign the appropriate PID automatically
+                    let pad_template = match mux.pad_template("sink_%d") {
+                        Some(t) => t,
+                        None => {
+                            error!(
+                                "MPEGTSSRT {}: mpegtsmux has no sink_%d pad template",
+                                instance_id_clone
+                            );
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    let mux_sink = match mux.request_pad(&pad_template, None, None) {
+                        Some(p) => p,
+                        None => {
+                            error!(
+                                "MPEGTSSRT {}: Failed to request pad from mpegtsmux",
+                                instance_id_clone
+                            );
+                            return gst::PadProbeReturn::Ok;
+                        }
+                    };
+
+                    // Link: identity src -> parser sink
+                    if let Err(e) = pad.link(&parser_sink) {
+                        error!(
+                            "MPEGTSSRT {}: Failed to link identity to parser: {:?}",
+                            instance_id_clone, e
+                        );
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    // Link: parser src -> mpegtsmux sink
+                    if let Err(e) = parser_src.link(&mux_sink) {
+                        error!(
+                            "MPEGTSSRT {}: Failed to link parser to mux: {:?}",
+                            instance_id_clone, e
+                        );
+                        return gst::PadProbeReturn::Ok;
+                    }
+
+                    info!(
+                        "MPEGTSSRT {}: Video chain linked: identity -> {} -> mpegtsmux ({})",
+                        instance_id_clone,
+                        parser_name,
+                        mux_sink.name()
+                    );
+
+                    gst::PadProbeReturn::Ok
+                });
             }
 
             info!(
-                "Video input: dynamic parser insertion enabled (H.264/H.265 with config-interval=1)"
+                "Video input {}: dynamic parser insertion enabled (H.264/H.265 with config-interval=1)",
+                i
             );
 
             // NOTE: No internal_links for video - linking happens dynamically in the pad probe
@@ -703,18 +732,30 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
                             "Opus",
                         )
                     } else {
-                        error!(
-                            "MPEGTSSRT {}: Unsupported audio format: {} (track {})",
-                            instance_id_clone, caps_name, track_index
-                        );
+                        if let Some(input) = pad.parent_element() {
+                            let reason = audio_refusal(
+                                BLOCK_NAME,
+                                "raw, AAC, MP3, AC-3, DTS or Opus",
+                                &caps_name,
+                            );
+                            refuse_input(
+                                &input,
+                                &format!("{} (audio track {})", reason, track_index),
+                            );
+                        }
                         return gst::PadProbeReturn::Ok;
                     };
 
                     if let Err(e) = result {
-                        error!(
-                            "MPEGTSSRT {}: Failed to build audio chain (track {}): {}",
-                            instance_id_clone, track_index, e
-                        );
+                        if let Some(input) = pad.parent_element() {
+                            refuse_input(
+                                &input,
+                                &format!(
+                                    "{} could not build its audio chain (track {}): {}",
+                                    BLOCK_NAME, track_index, e
+                                ),
+                            );
+                        }
                     }
 
                     gst::PadProbeReturn::Ok
@@ -730,11 +771,15 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
             elements.push((audio_input_id, audio_input));
         }
 
-        // Link mux to sink
-        internal_links.push((
-            ElementPadRef::pad(&mux_id, "src"),
-            ElementPadRef::pad(&sink_id, "sink"),
-        ));
+        // Link mux to sink; a caller gets a leaky queue in between (#1259).
+        super::srt_sink::link_mux_to_srtsink(
+            instance_id,
+            &mux_id,
+            &sink_id,
+            &srtsink,
+            &mut elements,
+            &mut internal_links,
+        )?;
 
         info!(
             "Created MPEG-TS/SRT block with {} video track(s) and {} audio chain(s)",
@@ -747,6 +792,17 @@ impl BlockBuilder for MpegTsSrtOutputBuilder {
             bus_message_handler: None,
             pad_properties: HashMap::new(),
         })
+    }
+}
+
+/// The suffix of a video track's element names, matching the internal element
+/// ids `get_external_pads` gives the video pads: none for a single track
+/// (`video_input`), `_{index}` otherwise (`video_input_0`, `video_input_1`, ...).
+fn video_track_suffix(num_video_tracks: usize, index: usize) -> String {
+    if num_video_tracks == 1 {
+        String::new()
+    } else {
+        format!("_{}", index)
     }
 }
 
@@ -906,8 +962,8 @@ pub fn get_blocks() -> Vec<BlockDefinition> {
 /// Get MPEG-TS/SRT Output block definition (metadata only).
 fn mpegtssrt_output_definition() -> BlockDefinition {
     BlockDefinition {
-        id: "builtin.mpegtssrt_output".to_string(),
-        name: "MPEG-TS/SRT Output".to_string(),
+        id: BLOCK_DEFINITION_ID.to_string(),
+        name: BLOCK_NAME.to_string(),
         description: "Muxes multiple audio/video streams to MPEG Transport Stream and outputs via SRT. Supports H.264, H.265, and DIRAC video codecs only (AV1 and VP9 are NOT supported by MPEG-TS standard). Auto-encodes raw audio to AAC. Optimized for UDP streaming with alignment=7.".to_string(),
         category: "Outputs".to_string(),
         exposed_properties: vec![
@@ -924,6 +980,7 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "num_audio_tracks".to_string(),
@@ -938,11 +995,12 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "srt_uri".to_string(),
                 label: "SRT URI".to_string(),
-                description: "SRT URI (e.g., 'srt://127.0.0.1:5000?mode=caller' or 'srt://:5000?mode=listener')".to_string(),
+                description: "SRT URI, e.g. 'srt://127.0.0.1:5000?mode=caller', 'srt://:5000?mode=listener', or 'srt+relay://<id>' to send via the SRT relay".to_string(),
                 property_type: PropertyType::String,
                 default_value: Some(PropertyValue::String(DEFAULT_SRT_OUTPUT_URI.to_string())),
                 mapping: PropertyMapping {
@@ -952,6 +1010,7 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "latency".to_string(),
@@ -966,11 +1025,12 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "wait_for_connection".to_string(),
                 label: "Wait For Connection".to_string(),
-                description: "Block the stream until a peer connects (default: false). Same default across all SRT input/output blocks.".to_string(),
+                description: "Listener mode: block the stream until a peer connects (default: false). A caller always waits.".to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(DEFAULT_SRT_WAIT_FOR_CONNECTION)),
                 mapping: PropertyMapping {
@@ -980,6 +1040,7 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "auto_reconnect".to_string(),
@@ -994,6 +1055,7 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "sync".to_string(),
@@ -1008,6 +1070,7 @@ fn mpegtssrt_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         // External pads are now computed dynamically based on num_video_tracks and num_audio_tracks properties

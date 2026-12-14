@@ -186,6 +186,7 @@ docker run -d \
   -v /usr/lib/libDeckLinkPreviewAPI.so:/lib/libDeckLinkPreviewAPI.so:ro \
   -v /usr/lib/blackmagic:/lib/blackmagic:ro \
   -v ./media:/media \
+  -e STROM_MEDIA_PATH=/media \
   -v ./data:/data \
   --network host \
   --name strom \
@@ -250,6 +251,13 @@ Add a "DeckLink Output" block and configure:
 In `Audio only` mode `decklinkvideosink` is still created internally and fed
 black frames at 1080p25/UYVY — required for `decklinkaudiosink` to operate. The
 `Video Mode` and `Video Format` properties are ignored in this case.
+
+Audio may arrive with any channel count, rate and sample format. The block
+converts it to 48 kHz and to the smallest channel count the card takes (2, 8 or
+16) that holds every input channel: input channel N plays on output channel N,
+and the remaining channels are silent. Mono plays on both channels of a stereo pair.
+More channels than the card takes fail the flow with a message; reduce them
+with an Audio Router block first.
 
 ### Testing Inside Container
 
@@ -383,4 +391,4 @@ shows the connector mapping per sub-device — see "Configure the Card" above).
 - [Blackmagic Design Support](https://www.blackmagicdesign.com/support)
 - [Desktop Video Downloads](https://www.blackmagicdesign.com/support/family/capture-and-playback)
 - [GStreamer DeckLink Plugin](https://gstreamer.freedesktop.org/documentation/decklink/)
-- [Strom Docker Guide](../../docs/DOCKER.md)
+- [Strom Docker Guide](../../../docs/DOCKER.md)

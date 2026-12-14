@@ -6,17 +6,21 @@
 //!
 //! Processing branch (when active):
 //! ```text
-//! GL path:
 //! [tee] ─┬─ (passthrough)
-//!         └─ queue ─[pad probe: rate limit]─→ glcolorscale
-//!            → capsfilter(GL,RGBA,WxH) → gldownload
-//!            → capsfilter(RGBA,WxH) → appsink
-//!
-//! Non-GL path:
-//! [tee] ─┬─ (passthrough)
-//!         └─ queue ─[pad probe: rate limit]─→ videoconvertscale
+//!         └─ queue ─[pad probe: rate limit]─→ [scale and convert]
 //!            → capsfilter(RGBA,WxH) → appsink
 //! ```
+//!
+//! The tap is a consumer of whatever the tee carries. The scale-and-convert
+//! chain is what [`video_adapt::decide`] calls for with
+//! `Consumer::ScaleConvert`, from the tee's negotiated caps, for an output of
+//! RGBA at the thumbnail's size in system memory: for GL memory in any format
+//! or texture target, `glcolorconvert ! glcolorscale ! glcolorconvert`, then
+//! the download, so only the small frame crosses the bus; for GPU memory
+//! whose scaler is missing, its download, then `videoscale ! videoconvert`;
+//! for system memory, `videoscale ! videoconvert`. What it cannot read (GPU
+//! memory nothing here downloads, anything but raw video) is refused before
+//! anything is attached to the tee.
 //!
 //! Frame rate is limited via a pad probe on the queue src pad that drops
 //! buffers arriving sooner than `update_interval`. This is invisible to
@@ -35,6 +39,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 use crate::gst::thumbnail::ThumbnailError;
+use crate::gst::video_adapt::{self, Consumer};
 
 /// Configuration for a thumbnail tap.
 #[derive(Debug, Clone)]
@@ -49,10 +54,19 @@ pub struct ThumbnailTapConfig {
     pub idle_timeout: Duration,
     /// Minimum interval between frame captures in the appsink callback.
     pub update_interval: Duration,
-    /// Cached JPEG time-to-live — ignored when stale thumbnails are
-    /// preferred over timeout errors (current behaviour).
-    #[allow(dead_code)]
-    pub cache_ttl: Duration,
+    /// Oldest picture the tap still serves. A source that stops sending
+    /// frames leaves its last picture behind; past this age the tap answers
+    /// Timeout instead of passing it off as live. A few `update_interval`s,
+    /// so a late grab or two do not make the picture flicker. Sources that
+    /// stand still but keep sending (a paused player repeats its frame) stay
+    /// fresh. Raised to at least two `update_interval`s, the tap's own gap
+    /// between pictures.
+    ///
+    /// A source that sends frames less often than `max_age` (a slideshow, a
+    /// timelapse, a screen share or NDI source that only sends on change)
+    /// alternates between a picture and Timeout, although it runs. The tap
+    /// cannot tell it from a source that stopped.
+    pub max_age: Duration,
 }
 
 impl Default for ThumbnailTapConfig {
@@ -63,7 +77,7 @@ impl Default for ThumbnailTapConfig {
             jpeg_quality: 75,
             idle_timeout: Duration::from_secs(10),
             update_interval: Duration::from_secs(1),
-            cache_ttl: Duration::from_millis(500),
+            max_age: Duration::from_secs(3),
         }
     }
 }
@@ -80,6 +94,8 @@ struct TapState {
     tee_src_pad: Option<gst::Pad>,
     /// Cached JPEG bytes and the time they were generated.
     cached_jpeg: Option<(Vec<u8>, Instant)>,
+    /// The tee caps last refused, so a polling client logs the refusal once.
+    refused_caps: Option<gst::Caps>,
 }
 
 impl TapState {
@@ -90,6 +106,7 @@ impl TapState {
             branch_elements: Vec::new(),
             tee_src_pad: None,
             cached_jpeg: None,
+            refused_caps: None,
         }
     }
 }
@@ -104,6 +121,10 @@ pub struct ThumbnailTap {
     pipeline: gst::Pipeline,
     config: ThumbnailTapConfig,
     state: Arc<Mutex<TapState>>,
+    /// Orders attaching and detaching. Detaching stops the branch without
+    /// the state lock: the appsink callback takes that lock to store a frame,
+    /// and stopping waits for the callback.
+    lifecycle: Mutex<()>,
     name_prefix: String,
 }
 
@@ -116,20 +137,19 @@ impl ThumbnailTap {
         pipeline: &gst::Pipeline,
         name_prefix: &str,
         tee: gst::Element,
-        config: ThumbnailTapConfig,
+        mut config: ThumbnailTapConfig,
     ) -> Self {
+        // A picture is grabbed once per update_interval; a shorter max_age
+        // would answer Timeout between two grabs of a running source.
+        config.max_age = config.max_age.max(config.update_interval.saturating_mul(2));
         Self {
             tee,
             pipeline: pipeline.clone(),
             config,
             state: Arc::new(Mutex::new(TapState::new())),
+            lifecycle: Mutex::new(()),
             name_prefix: name_prefix.to_string(),
         }
-    }
-
-    /// Get the tee element to insert into a video chain.
-    pub fn tee_element(&self) -> &gst::Element {
-        &self.tee
     }
 
     /// Request a thumbnail. Activates the branch if needed. Returns JPEG bytes.
@@ -145,13 +165,16 @@ impl ThumbnailTap {
             return Err(ThumbnailError::Timeout);
         }
 
-        // Return cached JPEG — even if slightly stale, a 1-2s old thumbnail
-        // is better than returning Timeout and causing a visual flicker.
-        if let Some((ref jpeg, _)) = state.cached_jpeg {
-            return Ok(jpeg.clone());
+        // Return the cached JPEG while it is younger than `max_age`: a grab
+        // or two late is better than a flicker, but a picture from a source
+        // that stopped would pass for a live one.
+        if let Some((ref jpeg, captured)) = state.cached_jpeg {
+            if captured.elapsed() <= self.config.max_age {
+                return Ok(jpeg.clone());
+            }
         }
 
-        // Branch active but no frame captured yet
+        // Branch active but no frame captured yet, or none for `max_age`
         Err(ThumbnailError::Timeout)
     }
 
@@ -171,6 +194,7 @@ impl ThumbnailTap {
 
     /// Attach the processing branch to the tee on the running pipeline.
     fn activate_branch(&self) -> Result<(), ThumbnailError> {
+        let _lifecycle = self.lifecycle.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         if state.active {
             return Ok(());
@@ -200,13 +224,53 @@ impl ThumbnailTap {
             return Err(ThumbnailError::PipelineNotRunning);
         }
 
-        if !has_caps {
+        let Some(tee_caps) = tee_caps else {
             debug!(
                 "Skipping activation for {}: no caps on tee sink",
                 self.name_prefix
             );
             return Err(ThumbnailError::PipelineNotRunning);
-        }
+        };
+
+        // The thumbnail: RGBA at its size, in system memory, for the JPEG
+        // encoder.
+        let caps_str = format!(
+            "video/x-raw,format=RGBA,width={},height={}",
+            self.config.width, self.config.height
+        );
+        let caps = gst::Caps::from_str(&caps_str)
+            .map_err(|e| ThumbnailError::FrameMapping(format!("caps: {}", e)))?;
+
+        // What the tee carries decides the branch, as for Video Format: GPU
+        // memory is scaled where it is when its scaler takes it (GL in any
+        // format or texture target goes through `glcolorconvert` first), then
+        // downloaded small; otherwise it is downloaded first and scaled on
+        // the CPU. What the CPU cannot read is refused here, before anything
+        // is attached. A branch that cannot take the tee's caps would only
+        // have its link refused.
+        let adapters = match video_adapt::decide(
+            &tee_caps,
+            Consumer::ScaleConvert(&caps),
+            video_adapt::factory_available,
+        ) {
+            Ok(adapters) => {
+                state.refused_caps = None;
+                adapters
+            }
+            Err(refusal) => {
+                if state.refused_caps.as_ref() != Some(&tee_caps) {
+                    warn!(
+                        "Thumbnail for {} not attached: the tee carries {} ({})",
+                        self.name_prefix, tee_caps, refusal
+                    );
+                    state.refused_caps = Some(tee_caps.clone());
+                }
+                return Err(ThumbnailError::UnsupportedFormat(format!(
+                    "{}: {}",
+                    tee_caps, refusal
+                )));
+            }
+        };
 
         debug!(
             "Activating thumbnail branch for {} ({}x{})",
@@ -227,74 +291,41 @@ impl ThumbnailTap {
             .build()
             .map_err(|e| ThumbnailError::FrameMapping(format!("queue: {}", e)))?;
 
-        // Check if the tee outputs GL memory — if so, scale on GPU before downloading.
-        let is_gl = self
-            .tee
-            .static_pad("sink")
-            .and_then(|p| p.current_caps())
-            .map(|caps| caps.to_string().contains("memory:GLMemory"))
-            .unwrap_or(false);
+        let adapter_prefix = format!("{}_thumb", prefix);
 
-        let mut branch_elements: Vec<gst::Element> = Vec::new();
-
-        if is_gl {
-            // GL path: scale on GPU, then download the small frame.
-            // glcolorscale requires RGBA — the compositor tee already carries RGBA.
-            let scale = gst::ElementFactory::make("glcolorscale")
-                .name(format!("{}_thumb_glscale", prefix))
-                .build()
-                .map_err(|e| ThumbnailError::FrameMapping(format!("glcolorscale: {}", e)))?;
-            branch_elements.push(scale);
-
-            let gl_caps_str = format!(
-                "video/x-raw(memory:GLMemory),format=RGBA,width={},height={}",
-                self.config.width, self.config.height
-            );
-            let gl_caps = gst::Caps::from_str(&gl_caps_str)
-                .map_err(|e| ThumbnailError::FrameMapping(format!("gl caps: {}", e)))?;
-            let gl_capsfilter = gst::ElementFactory::make("capsfilter")
-                .name(format!("{}_thumb_glcaps", prefix))
-                .property("caps", &gl_caps)
-                .build()
-                .map_err(|e| ThumbnailError::FrameMapping(format!("gl capsfilter: {}", e)))?;
-            branch_elements.push(gl_capsfilter);
-
-            let download = gst::ElementFactory::make("gldownload")
-                .name(format!("{}_thumb_gldownload", prefix))
-                .build()
-                .map_err(|e| ThumbnailError::FrameMapping(format!("gldownload: {}", e)))?;
-            branch_elements.push(download);
-        } else {
-            // Non-GL path: CPU-based format conversion and scaling.
-            let convert = gst::ElementFactory::make("videoconvertscale")
-                .name(format!("{}_thumb_convert", prefix))
-                .build()
-                .map_err(|e| ThumbnailError::FrameMapping(format!("videoconvertscale: {}", e)))?;
-            branch_elements.push(convert);
+        let branch_elements = video_adapt::build_elements(&adapters, &adapter_prefix)
+            .map_err(ThumbnailError::FrameMapping)?;
+        for element in &branch_elements {
+            // Threads the CPU conversion on macOS; a no-op elsewhere.
+            crate::gpu::configure_video_convert(element);
         }
 
-        let caps_str = format!(
-            "video/x-raw,format=RGBA,width={},height={}",
-            self.config.width, self.config.height
-        );
-        let caps = gst::Caps::from_str(&caps_str)
-            .map_err(|e| ThumbnailError::FrameMapping(format!("caps: {}", e)))?;
         let capsfilter = gst::ElementFactory::make("capsfilter")
             .name(format!("{}_thumb_caps", prefix))
             .property("caps", &caps)
             .build()
             .map_err(|e| ThumbnailError::FrameMapping(format!("capsfilter: {}", e)))?;
 
+        // `async` off: the branch joins a pipeline that is already running, and
+        // a sink still wanting a preroll answers that state change with ASYNC,
+        // taking the pipeline back to PAUSED until a frame arrives. Activation
+        // is allowed during that wait, and a branch attached inside one never
+        // completes its own state change: it takes a single buffer, then blocks
+        // its streaming thread.
         let appsink = gst_app::AppSink::builder()
             .name(format!("{}_thumb_sink", prefix))
             .max_buffers(1)
             .drop(true)
             .sync(false)
+            .async_(false)
             .build();
 
         // Set up appsink callback — pad probe on queue src limits fps,
         // so every frame that arrives here should be encoded.
-        let callback_state = Arc::clone(&self.state);
+        // Weak: the appsink is one of the branch elements the state holds, so
+        // a strong handle here would keep the branch alive after the pipeline
+        // is gone, if it was never detached.
+        let callback_state = Arc::downgrade(&self.state);
         let jpeg_quality = self.config.jpeg_quality;
         let thumb_width = self.config.width;
         let thumb_height = self.config.height;
@@ -336,6 +367,9 @@ impl ThumbnailTap {
                     match encode_rgba_frame_as_jpeg(&frame, thumb_width, thumb_height, jpeg_quality)
                     {
                         Ok(jpeg) => {
+                            let Some(callback_state) = callback_state.upgrade() else {
+                                return Err(gst::FlowError::Flushing);
+                            };
                             let mut state = callback_state.lock().unwrap();
                             state.cached_jpeg = Some((jpeg, Instant::now()));
                         }
@@ -353,8 +387,7 @@ impl ThumbnailTap {
         );
 
         // Build the full element chain:
-        //   GL:     queue [pad probe] → glcolorscale → glcaps → gldownload → capsfilter → appsink
-        //   non-GL: queue [pad probe] → videoconvertscale → capsfilter → appsink
+        //   queue [pad probe] → [what decide() called for] → capsfilter → appsink
         let mut elements: Vec<gst::Element> = vec![queue.clone()];
         elements.extend(branch_elements.iter().cloned());
         elements.push(capsfilter.clone());
@@ -386,21 +419,6 @@ impl ThumbnailTap {
                 })?;
             }
 
-            // Request a high-numbered pad (src_999) to avoid colliding with
-            // pipeline-assigned pads (src_0, src_1, ...) regardless of activation order.
-            // This is intentional — auto-assigned pads would work but a fixed name
-            // makes the branch easily identifiable in debug graphs and logs.
-            let tee_pad = self
-                .tee
-                .request_pad_simple("src_999")
-                .ok_or_else(|| ThumbnailError::PadNotFound("tee src_999".to_string()))?;
-            let queue_sink = queue
-                .static_pad("sink")
-                .ok_or_else(|| ThumbnailError::PadNotFound("queue sink".to_string()))?;
-            tee_pad.link(&queue_sink).map_err(|e| {
-                ThumbnailError::FrameMapping(format!("Failed to link tee→queue: {}", e))
-            })?;
-
             // Rate-limit via pad probe on queue src: drop buffers that arrive
             // sooner than update_interval since the last passed buffer.
             // This is invisible to caps negotiation (unlike videorate).
@@ -420,8 +438,12 @@ impl ThumbnailTap {
                 gst::PadProbeReturn::Ok
             });
 
-            // Sync all elements to parent state
-            for elem in &elements {
+            // Start the branch from the sink up, and only then let the tee
+            // feed it. An element not running yet answers a push with
+            // FLUSHING, and the tee hands that upstream (allow-not-linked
+            // forgives only NOT_LINKED): the tapped chain's source pauses its
+            // task without an error, and picture and thumbnail stand still.
+            for elem in elements.iter().rev() {
                 elem.sync_state_with_parent().map_err(|e| {
                     ThumbnailError::FrameMapping(format!(
                         "Failed to sync {} state: {}",
@@ -431,11 +453,33 @@ impl ThumbnailTap {
                 })?;
             }
 
+            // Request a high-numbered pad (src_999) to avoid colliding with
+            // pipeline-assigned pads (src_0, src_1, ...) regardless of activation order.
+            // This is intentional — auto-assigned pads would work but a fixed name
+            // makes the branch easily identifiable in debug graphs and logs.
+            let tee_pad = self
+                .tee
+                .request_pad_simple("src_999")
+                .ok_or_else(|| ThumbnailError::PadNotFound("tee src_999".to_string()))?;
+            let queue_sink = queue
+                .static_pad("sink")
+                .ok_or_else(|| ThumbnailError::PadNotFound("queue sink".to_string()))?;
+            tee_pad.link(&queue_sink).map_err(|e| {
+                ThumbnailError::FrameMapping(format!("Failed to link tee→queue: {}", e))
+            })?;
+
             Ok(())
         })();
 
         if let Err(e) = add_result {
-            // Rollback: remove any elements we added
+            // Rollback: release the tee pad, if it was requested, so the next
+            // attempt can request it again, and remove any elements we added.
+            if let Some(tee_pad) = self.tee.static_pad("src_999") {
+                if let Some(peer) = tee_pad.peer() {
+                    let _ = tee_pad.unlink(&peer);
+                }
+                self.tee.release_request_pad(&tee_pad);
+            }
             for elem in &added {
                 let _ = elem.set_state(gst::State::Null);
                 let _ = self.pipeline.remove(elem);
@@ -459,15 +503,27 @@ impl ThumbnailTap {
 
     /// Detach the processing branch from the tee.
     fn deactivate_branch(&self) -> Result<(), ThumbnailError> {
-        let mut state = self.state.lock().unwrap();
-        if !state.active {
-            return Ok(());
-        }
+        let _lifecycle = self.lifecycle.lock().unwrap();
+
+        // Take the branch out of the state and release the state lock before
+        // stopping it: a frame still in the branch reaches the appsink
+        // callback, which needs that lock, and stopping waits for it.
+        let (branch_elements, tee_src_pad) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.active {
+                return Ok(());
+            }
+            state.active = false;
+            (
+                std::mem::take(&mut state.branch_elements),
+                state.tee_src_pad.take(),
+            )
+        };
 
         debug!("Deactivating thumbnail branch for {}", self.name_prefix);
 
         // Unlink tee src pad from queue sink
-        if let Some(ref tee_src_pad) = state.tee_src_pad {
+        if let Some(ref tee_src_pad) = tee_src_pad {
             if let Some(peer) = tee_src_pad.peer() {
                 let _ = tee_src_pad.unlink(&peer);
             }
@@ -476,16 +532,17 @@ impl ThumbnailTap {
         }
 
         // Set all branch elements to Null and remove from pipeline
-        for elem in &state.branch_elements {
+        for elem in &branch_elements {
             let _ = elem.set_state(gst::State::Null);
         }
-        for elem in &state.branch_elements {
+        for elem in &branch_elements {
             let _ = self.pipeline.remove(elem);
         }
-
-        state.branch_elements.clear();
-        state.tee_src_pad = None;
-        state.active = false;
+        // The picture showed what the branch saw; without the branch it
+        // goes stale and would pass for a live one after the next attach.
+        // Cleared once the branch is stopped: its last frame may still have
+        // landed while it stopped.
+        self.state.lock().unwrap().cached_jpeg = None;
 
         debug!("Thumbnail branch deactivated for {}", self.name_prefix);
         Ok(())
@@ -559,14 +616,255 @@ pub fn new_tap_store() -> ThumbnailTapStore {
 mod tests {
     use super::*;
 
+    /// Detaching must not wait on a frame the branch is still encoding.
+    /// The appsink callback stores its JPEG under the tap's state lock; a
+    /// detach that held that lock while stopping the branch waited for
+    /// the streaming thread, which waited for the lock: the tap, and every
+    /// request for it, hung for good. A source that never waits and no
+    /// rate limit keep a frame in the branch at every detach.
     #[test]
-    fn test_thumbnail_tap_config_default() {
-        let config = ThumbnailTapConfig::default();
-        assert_eq!(config.width, 320);
-        assert_eq!(config.height, 180);
-        assert_eq!(config.jpeg_quality, 75);
-        assert_eq!(config.idle_timeout, Duration::from_secs(10));
-        assert_eq!(config.update_interval, Duration::from_secs(1));
-        assert_eq!(config.cache_ttl, Duration::from_millis(500));
+    fn test_detaching_never_waits_on_the_branch() {
+        const ATTACHES: usize = 20;
+
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc ! video/x-raw,width=320,height=180 ! \
+             tee name=t allow-not-linked=true ! queue ! fakesink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let tee = pipeline.by_name("t").unwrap();
+        let config = ThumbnailTapConfig {
+            update_interval: Duration::ZERO,
+            ..Default::default()
+        };
+        let tap = Arc::new(ThumbnailTap::new_with_tee(
+            &pipeline,
+            "detach_test",
+            tee,
+            config,
+        ));
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+        assert!(res.is_ok());
+
+        let mut hung_at = None;
+        for attempt in 0..ATTACHES {
+            tap.activate_branch().unwrap();
+
+            // Detach once frames reach the callback.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while tap.state.lock().unwrap().cached_jpeg.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            tap.state.lock().unwrap().cached_jpeg = None;
+
+            let (done, detached) = std::sync::mpsc::channel();
+            let detaching = tap.clone();
+            std::thread::spawn(move || {
+                let _ = detaching.deactivate_branch();
+                let _ = done.send(());
+            });
+            if detached.recv_timeout(Duration::from_secs(5)).is_err() {
+                hung_at = Some(attempt);
+                break;
+            }
+        }
+        if hung_at.is_none() {
+            pipeline.set_state(gst::State::Null).unwrap();
+        }
+
+        assert_eq!(hung_at, None, "detaching the branch hung");
+    }
+
+    /// A picture belongs to the branch that made it. Once the branch is
+    /// detached the tee's frames go nowhere, so after the next attach the
+    /// old picture is no proof that anything still flows: a chain that
+    /// stopped meanwhile must answer Timeout, not its last frame from
+    /// before.
+    #[test]
+    fn test_reattached_tap_does_not_serve_a_picture_from_before() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 ! \
+             tee name=t allow-not-linked=true ! queue ! fakesink sync=true",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let tee = pipeline.by_name("t").unwrap();
+        let tap =
+            ThumbnailTap::new_with_tee(&pipeline, "stale_test", tee.clone(), Default::default());
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut picture = tap.get_thumbnail();
+        while picture.is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            picture = tap.get_thumbnail();
+        }
+        assert!(picture.is_ok(), "no picture while the chain runs");
+
+        tap.deactivate_branch().unwrap();
+        // The chain stops: no frame reaches the tee any more.
+        tee.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tap.state.lock().unwrap().active && Instant::now() < deadline {
+            let _ = tap.get_thumbnail();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let picture = tap.get_thumbnail();
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(
+            matches!(picture, Err(ThumbnailError::Timeout)),
+            "reattached tap answered {:?} without a new frame",
+            picture.map(|jpeg| jpeg.len())
+        );
+    }
+
+    /// Attaching the branch must never stop the chain it taps. A tee pad
+    /// linked to a branch that is not running yet answers the tee's push
+    /// with FLUSHING, and the tee hands that upstream: the source pauses
+    /// its task without an error, the chain stands still and the branch,
+    /// active, waits for a frame that never comes (504 for as long as it is
+    /// polled). A source that never waits makes the window between
+    /// linking and starting the branch easy to hit.
+    #[test]
+    fn test_attaching_never_stops_the_tapped_chain() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc ! video/x-raw,width=64,height=36 ! \
+             tee name=t allow-not-linked=true ! queue ! fakesink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let passed = Arc::new(AtomicU64::new(0));
+        let counter = passed.clone();
+        pipeline
+            .by_name("out")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        let tee = pipeline.by_name("t").unwrap();
+        let tap = ThumbnailTap::new_with_tee(&pipeline, "attach_test", tee, Default::default());
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let (res, _, _) = pipeline.state(gst::ClockTime::from_seconds(5));
+        assert!(res.is_ok());
+
+        let flows = |passed: &AtomicU64| {
+            let before = passed.load(Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while passed.load(Ordering::Relaxed) == before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            passed.load(Ordering::Relaxed) != before
+        };
+        let mut stopped_at = None;
+        for attempt in 0..200 {
+            tap.activate_branch().unwrap();
+            if !flows(&passed) {
+                stopped_at = Some(attempt);
+                break;
+            }
+            tap.deactivate_branch().unwrap();
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(
+            stopped_at, None,
+            "the chain stopped after attaching the branch"
+        );
+    }
+
+    /// `max_age` never undercuts the tap's own grab interval.
+    #[test]
+    fn test_max_age_covers_two_grabs() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let tee = gst::ElementFactory::make("tee").build().unwrap();
+        let config = ThumbnailTapConfig {
+            update_interval: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let tap = ThumbnailTap::new_with_tee(&pipeline, "age_floor", tee, config);
+        assert_eq!(tap.config.max_age, Duration::from_secs(10));
+    }
+
+    /// Poll `tap` until it serves a picture or `within` passes.
+    fn first_picture(tap: &ThumbnailTap, within: Duration) -> Result<Vec<u8>, ThumbnailError> {
+        let deadline = Instant::now() + within;
+        let mut picture = tap.get_thumbnail();
+        while picture.is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            picture = tap.get_thumbnail();
+        }
+        picture
+    }
+
+    /// A tap that is attached and polled must not keep serving its last
+    /// picture once the source stops sending frames: the picture would pass
+    /// for a live one. A source that keeps sending stays served past
+    /// `max_age`.
+    #[test]
+    fn test_tap_does_not_serve_a_picture_after_frames_stop() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "videotestsrc is-live=true ! video/x-raw,width=320,height=180,framerate=30/1 ! \
+             tee name=t allow-not-linked=true ! queue ! fakesink sync=true",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let tee = pipeline.by_name("t").unwrap();
+        let config = ThumbnailTapConfig {
+            update_interval: Duration::from_millis(100),
+            max_age: Duration::from_millis(1000),
+            ..Default::default()
+        };
+        let tap = ThumbnailTap::new_with_tee(&pipeline, "age_test", tee.clone(), config);
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let picture = first_picture(&tap, Duration::from_secs(5));
+        assert!(picture.is_ok(), "no picture while the chain runs");
+
+        // Frames keep coming: served well past max_age.
+        let mut gaps = 0;
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            if tap.get_thumbnail().is_err() {
+                gaps += 1;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // The source stops: no frame reaches the tee any more.
+        tee.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            let _ = tap.get_thumbnail();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let stale = tap.get_thumbnail();
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(gaps, 0, "a running source went without a picture");
+        assert!(
+            matches!(stale, Err(ThumbnailError::Timeout)),
+            "tap answered {:?} with no frame for longer than max_age",
+            stale.map(|jpeg| jpeg.len())
+        );
     }
 }

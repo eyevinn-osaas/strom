@@ -5,7 +5,7 @@
 //! Requires the NDI SDK from NewTek/Vizrt to be installed.
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
-use crate::gpu::video_convert_mode;
+use crate::gst::download_front;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -22,14 +22,17 @@ fn bandwidth_enum_values() -> Vec<EnumValue> {
         EnumValue {
             value: "100".to_string(),
             label: Some("Highest".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "10".to_string(),
             label: Some("Audio Only".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "-10".to_string(),
             label: Some("Metadata Only".to_string()),
+            visible_when: None,
         },
     ]
 }
@@ -40,14 +43,17 @@ fn mode_enum_values() -> Vec<EnumValue> {
         EnumValue {
             value: "combined".to_string(),
             label: Some("Audio + Video".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "video".to_string(),
             label: Some("Video Only".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "audio".to_string(),
             label: Some("Audio Only".to_string()),
+            visible_when: None,
         },
     ]
 }
@@ -205,18 +211,10 @@ impl BlockBuilder for NDIInputBuilder {
         // Build pipeline based on mode
         match mode.as_str() {
             "combined" => {
-                // Video path - use detected video convert mode
-                let convert_mode = video_convert_mode();
-                let convert_element_name = convert_mode.element_name();
-                let videoconvert_id = format!("{}:videoconvert", instance_id);
+                // Video path: NDI delivers raw video in system memory, and it
+                // leaves the block as it arrives. A consumer that needs another
+                // format converts on its own input.
                 let videocaps_id = format!("{}:videocapsfilter", instance_id);
-
-                let videoconvert = gst::ElementFactory::make(convert_element_name)
-                    .name(&videoconvert_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!("{}: {}", convert_element_name, e))
-                    })?;
 
                 let video_caps = gst::Caps::builder("video/x-raw").build();
                 let videocaps = gst::ElementFactory::make("capsfilter")
@@ -256,7 +254,6 @@ impl BlockBuilder for NDIInputBuilder {
                     })?;
 
                 elements.extend(vec![
-                    (videoconvert_id.clone(), videoconvert),
                     (videocaps_id.clone(), videocaps),
                     (audioconvert_id.clone(), audioconvert),
                     (audioresample_id.clone(), audioresample),
@@ -266,10 +263,6 @@ impl BlockBuilder for NDIInputBuilder {
                 internal_links.extend(vec![
                     (
                         ElementPadRef::pad(&demux_id, "video"),
-                        ElementPadRef::pad(&videoconvert_id, "sink"),
-                    ),
-                    (
-                        ElementPadRef::pad(&videoconvert_id, "src"),
                         ElementPadRef::pad(&videocaps_id, "sink"),
                     ),
                     (
@@ -292,18 +285,10 @@ impl BlockBuilder for NDIInputBuilder {
                 );
             }
             "video" => {
-                // Use detected video convert mode
-                let convert_mode = video_convert_mode();
-                let convert_element_name = convert_mode.element_name();
-                let videoconvert_id = format!("{}:videoconvert", instance_id);
+                // NDI delivers raw video in system memory, and it leaves the
+                // block as it arrives. A consumer that needs another format
+                // converts on its own input.
                 let capsfilter_id = format!("{}:capsfilter", instance_id);
-
-                let videoconvert = gst::ElementFactory::make(convert_element_name)
-                    .name(&videoconvert_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!("{}: {}", convert_element_name, e))
-                    })?;
 
                 let caps = gst::Caps::builder("video/x-raw").build();
                 let capsfilter = gst::ElementFactory::make("capsfilter")
@@ -312,21 +297,12 @@ impl BlockBuilder for NDIInputBuilder {
                     .build()
                     .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter: {}", e)))?;
 
-                elements.extend(vec![
-                    (videoconvert_id.clone(), videoconvert),
-                    (capsfilter_id.clone(), capsfilter),
-                ]);
+                elements.push((capsfilter_id.clone(), capsfilter));
 
-                internal_links.extend(vec![
-                    (
-                        ElementPadRef::pad(&demux_id, "video"),
-                        ElementPadRef::pad(&videoconvert_id, "sink"),
-                    ),
-                    (
-                        ElementPadRef::pad(&videoconvert_id, "src"),
-                        ElementPadRef::pad(&capsfilter_id, "sink"),
-                    ),
-                ]);
+                internal_links.push((
+                    ElementPadRef::pad(&demux_id, "video"),
+                    ElementPadRef::pad(&capsfilter_id, "sink"),
+                ));
 
                 info!(
                     "NDI Input (video) configured: ndi_name={}, bandwidth={}",
@@ -402,6 +378,28 @@ impl BlockBuilder for NDIInputBuilder {
     }
 }
 
+/// Add NDI Output's video input, `input (identity) ! videoconvert`, to
+/// `elements` and `links`. Returns the `videoconvert`'s id, which feeds the
+/// sink or combiner.
+///
+/// The block adapts what arrives (BLOCK_GUIDELINES): the input downloads GPU
+/// memory from the negotiated caps (`gst::download_front`), and the plain
+/// `videoconvert` turns the pixel format into one NDI takes, converting only
+/// when the format does not already fit.
+fn ndi_video_input(
+    instance_id: &str,
+    elements: &mut Vec<(String, gst::Element)>,
+    links: &mut Vec<(ElementPadRef, ElementPadRef)>,
+) -> Result<String, BlockBuildError> {
+    let input_id = format!("{}:input", instance_id);
+    let convert_id = format!("{}:videoconvert", instance_id);
+    let front = download_front::convert_front(&input_id, &convert_id, "NDI Output")?;
+    links.push(front.link());
+    elements.push((input_id, front.front));
+    elements.push((convert_id.clone(), front.convert));
+    Ok(convert_id)
+}
+
 /// NDI Output block builder.
 pub struct NDIOutputBuilder;
 
@@ -424,7 +422,7 @@ impl BlockBuilder for NDIOutputBuilder {
                     label: Some("V0".to_string()),
                     name: "video_in".to_string(),
                     media_type: MediaType::Video,
-                    internal_element_id: "videoconvert".to_string(),
+                    internal_element_id: "input".to_string(),
                     internal_pad_name: "sink".to_string(),
                 },
                 ExternalPad {
@@ -439,7 +437,7 @@ impl BlockBuilder for NDIOutputBuilder {
                 label: None,
                 name: "video_in".to_string(),
                 media_type: MediaType::Video,
-                internal_element_id: "videoconvert".to_string(),
+                internal_element_id: "input".to_string(),
                 internal_pad_name: "sink".to_string(),
             }],
             "audio" => vec![ExternalPad {
@@ -489,16 +487,10 @@ impl BlockBuilder for NDIOutputBuilder {
         // Build pipeline based on mode
         match mode.as_str() {
             "combined" => {
-                // Video path - use detected video convert mode
-                let convert_mode = video_convert_mode();
-                let convert_element_name = convert_mode.element_name();
-                let videoconvert_id = format!("{}:videoconvert", instance_id);
-                let videoconvert = gst::ElementFactory::make(convert_element_name)
-                    .name(&videoconvert_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!("{}: {}", convert_element_name, e))
-                    })?;
+                // Video path: the input adapts what arrives (see
+                // `ndi_video_input`).
+                let videoconvert_id =
+                    ndi_video_input(instance_id, &mut elements, &mut internal_links)?;
 
                 // Audio path
                 let audioconvert_id = format!("{}:audioconvert", instance_id);
@@ -537,14 +529,16 @@ impl BlockBuilder for NDIOutputBuilder {
                 })?;
                 let audio_pad_name = audio_pad.name().to_string();
 
+                // Don't wait for a first buffer to start: an input with no
+                // data yet would keep the flow from reaching PLAYING.
                 let ndisink = gst::ElementFactory::make("ndisink")
                     .name(&ndisink_id)
                     .property("ndi-name", &ndi_name)
+                    .property("async", false)
                     .build()
                     .map_err(|e| BlockBuildError::ElementCreation(format!("ndisink: {}", e)))?;
 
                 elements.extend(vec![
-                    (videoconvert_id.clone(), videoconvert),
                     (audioconvert_id.clone(), audioconvert),
                     (audioresample_id.clone(), audioresample),
                     (combiner_id.clone(), combiner),
@@ -573,29 +567,24 @@ impl BlockBuilder for NDIOutputBuilder {
                 info!("NDI Output (combined) configured: ndi_name={}", ndi_name);
             }
             "video" => {
-                // Use detected video convert mode
-                let convert_mode = video_convert_mode();
-                let convert_element_name = convert_mode.element_name();
-                let videoconvert_id = format!("{}:videoconvert", instance_id);
+                // The input adapts what arrives (see `ndi_video_input`).
+                let videoconvert_id =
+                    ndi_video_input(instance_id, &mut elements, &mut internal_links)?;
                 let ndisink_id = format!("{}:ndisink", instance_id);
 
-                let videoconvert = gst::ElementFactory::make(convert_element_name)
-                    .name(&videoconvert_id)
-                    .build()
-                    .map_err(|e| {
-                        BlockBuildError::ElementCreation(format!("{}: {}", convert_element_name, e))
-                    })?;
-
+                // Don't wait for a first buffer to start, as in the other
+                // modes. An async sink holds the flow in PAUSED until it
+                // prerolls, and an upstream that has no frame for it yet
+                // (an SRT input whose sender is not up, a track that never
+                // arrives) keeps the whole flow from reaching PLAYING (#1150).
                 let ndisink = gst::ElementFactory::make("ndisink")
                     .name(&ndisink_id)
                     .property("ndi-name", &ndi_name)
+                    .property("async", false)
                     .build()
                     .map_err(|e| BlockBuildError::ElementCreation(format!("ndisink: {}", e)))?;
 
-                elements.extend(vec![
-                    (videoconvert_id.clone(), videoconvert),
-                    (ndisink_id.clone(), ndisink),
-                ]);
+                elements.push((ndisink_id.clone(), ndisink));
 
                 internal_links.push((
                     ElementPadRef::pad(&videoconvert_id, "src"),
@@ -623,9 +612,12 @@ impl BlockBuilder for NDIOutputBuilder {
                         BlockBuildError::ElementCreation(format!("audioresample: {}", e))
                     })?;
 
+                // Don't wait for a first buffer to start: an input with no
+                // data yet would keep the flow from reaching PLAYING.
                 let ndisink = gst::ElementFactory::make("ndisink")
                     .name(&ndisink_id)
                     .property("ndi-name", &ndi_name)
+                    .property("async", false)
                     .build()
                     .map_err(|e| BlockBuildError::ElementCreation(format!("ndisink: {}", e)))?;
 
@@ -723,6 +715,7 @@ fn ndi_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "url_address".to_string(),
@@ -737,6 +730,7 @@ fn ndi_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "mode".to_string(),
@@ -753,6 +747,7 @@ fn ndi_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "bandwidth".to_string(),
@@ -769,6 +764,7 @@ fn ndi_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "timeout_ms".to_string(),
@@ -783,6 +779,7 @@ fn ndi_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "connect_timeout_ms".to_string(),
@@ -799,6 +796,7 @@ fn ndi_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {
@@ -855,6 +853,7 @@ fn ndi_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "mode".to_string(),
@@ -871,6 +870,7 @@ fn ndi_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {
@@ -879,7 +879,7 @@ fn ndi_output_definition() -> BlockDefinition {
                     label: Some("V0".to_string()),
                     name: "video_in".to_string(),
                     media_type: MediaType::Video,
-                    internal_element_id: "videoconvert".to_string(),
+                    internal_element_id: "input".to_string(),
                     internal_pad_name: "sink".to_string(),
                 },
                 ExternalPad {

@@ -3,6 +3,7 @@
 mod block_thumbnails;
 mod constructors;
 mod data_loading;
+mod devtools_links;
 mod dialogs;
 mod flow_ops;
 mod flow_selection;
@@ -34,7 +35,6 @@ use crate::state::{AppStateChannels, ConnectionState};
 use crate::system_monitor::SystemMonitorStore;
 use crate::thread_monitor::ThreadMonitorStore;
 use crate::webrtc_stats::WebRtcStatsStore;
-use crate::ws::WebSocketClient;
 
 // Local storage helpers (WASM only)
 #[cfg(target_arch = "wasm32")]
@@ -196,19 +196,53 @@ pub(crate) fn escape_xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Generate XSPF playlist content for VLC to play an SRT stream.
+/// Whether VLC can play this kind of SRT block at all: MPEG-TS/SRT Output only.
+/// EFP/SRT Output carries EFP, which VLC cannot demux, and VLC cannot send to
+/// an SRT input block.
+pub fn vlc_can_play_block(block_definition_id: &str) -> bool {
+    block_definition_id == "builtin.mpegtssrt_output"
+}
+
+/// The URL VLC opens to play an SRT output block, or `None` when VLC cannot
+/// reach the block.
 ///
-/// If the block is in listener mode (e.g., `srt://:5000?mode=listener`), VLC needs to
-/// connect as a caller. We transform the URI to use the server's hostname from the
-/// current browser URL.
-pub fn generate_vlc_playlist(srt_uri: &str, latency_ms: i32, stream_name: &str) -> String {
-    // Transform URI if it's in listener mode - VLC needs to connect as caller
-    let vlc_uri = transform_srt_uri_for_vlc(srt_uri);
+/// - A listener (`mode=listener`) is dialled at this server, see
+///   [`transform_srt_uri_for_vlc`].
+/// - An `srt+relay://` output is pulled from the relay's public address
+///   `relay_public`, with its passphrase. `None` while that is not known.
+///
+/// Only blocks that pass [`vlc_can_play_block`] qualify.
+pub fn vlc_player_uri(
+    block_definition_id: &str,
+    srt_uri: &str,
+    relay_public: Option<&str>,
+) -> Option<String> {
+    if !vlc_can_play_block(block_definition_id) {
+        return None;
+    }
+    match strom_types::srt_relay::parse_srt_relay_uri(srt_uri) {
+        Ok(Some(relay)) => {
+            relay_public.map(|public| strom_types::srt_relay::srt_relay_player_uri(public, &relay))
+        }
+        Err(_) => None,
+        // Default SRT mode is caller, so a listener needs explicit mode=listener.
+        Ok(None) if srt_uri.contains("mode=listener") => Some(transform_srt_uri_for_vlc(srt_uri)),
+        Ok(None) => None,
+    }
+}
 
-    let escaped_uri = escape_xml(&vlc_uri);
+/// Generate XSPF playlist content for VLC to play the SRT stream at
+/// `vlc_uri`, the URL VLC opens (see [`vlc_player_uri`]).
+pub fn generate_vlc_playlist(vlc_uri: &str, latency_ms: i32, stream_name: &str) -> String {
+    let escaped_uri = escape_xml(vlc_uri);
 
-    // Include SRT URL in the track title for easy identification
-    let title_with_url = format!("{} ({})", stream_name, vlc_uri);
+    // Include the SRT URL in the track title for easy identification, but
+    // not its passphrase: VLC shows the title. The location keeps it.
+    let title_with_url = format!(
+        "{} ({})",
+        stream_name,
+        strom_types::srt_relay::strip_srt_uri_secrets(vlc_uri)
+    );
     let escaped_title = escape_xml(&title_with_url);
 
     format!(
@@ -465,9 +499,6 @@ pub enum LogLevel {
 /// A log entry for pipeline messages
 #[derive(Debug, Clone)]
 pub struct LogEntry {
-    /// Timestamp when the message was received
-    #[allow(dead_code)]
-    pub timestamp: instant::Instant,
     /// Severity level
     pub level: LogLevel,
     /// The message content
@@ -487,7 +518,6 @@ impl LogEntry {
         flow_id: Option<strom_types::FlowId>,
     ) -> Self {
         Self {
-            timestamp: instant::Instant::now(),
             level,
             message,
             source,
@@ -558,12 +588,15 @@ pub struct StromApp {
     pending_flow_navigation: Option<strom_types::FlowId>,
     /// Flow ID to select on next frame (deferred to avoid accesskit focus issues)
     pending_flow_selection: Option<strom_types::FlowId>,
-    /// WebSocket client for real-time updates
-    ws_client: Option<WebSocketClient>,
     /// Connection state
     connection_state: ConnectionState,
     /// Channel-based state management
     channels: AppStateChannels,
+    /// Flow properties dialog to open next (flow ID, focus the Name field).
+    /// Set from the flow menu, which cannot fill the buffers while it borrows the flow list.
+    pending_flow_properties: Option<(strom_types::FlowId, bool)>,
+    /// Focus and select the Name field when the properties dialog next renders
+    properties_focus_name: bool,
     /// Flow properties being edited (flow ID)
     editing_properties_flow_id: Option<strom_types::FlowId>,
     /// Temporary name buffer for properties dialog
@@ -605,7 +638,8 @@ pub struct StromApp {
     network_interfaces_loaded: bool,
     /// Cached local video capture devices (Local Input block picker)
     video_devices: Vec<strom_types::discovery::DeviceResponse>,
-    /// Cached local audio capture devices (Local Input block picker)
+    /// Cached local audio devices, inputs and outputs (Local Input and Local
+    /// Output pickers)
     audio_devices: Vec<strom_types::discovery::DeviceResponse>,
     /// In-flight flag for video device fetch
     video_devices_loading: bool,
@@ -635,6 +669,8 @@ pub struct StromApp {
     spectrum_data: SpectrumDataStore,
     /// Loudness data storage for all EBU R128 loudness meters
     loudness_data: LoudnessDataStore,
+    /// Meter data storage for all Audio Processor blocks
+    audioprocessor_data: crate::audioprocessor::AudioProcessorDataStore,
     /// Latency data storage for all audio latency measurements
     latency_data: LatencyDataStore,
     /// Media player data storage for all media player blocks
@@ -677,6 +713,10 @@ pub struct StromApp {
     needs_initial_settings_apply: bool,
     /// System information from the backend (version, host details, runtime environment)
     system_info: Option<crate::api::SystemInfo>,
+    /// What this Strom can do on its network (`GET /api/capabilities`)
+    capabilities: crate::capabilities::CapabilitiesState,
+    /// Bumped by each capabilities load, so a newer one stops an older retry loop
+    capabilities_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Authentication status
     auth_status: Option<AuthStatusResponse>,
     /// Whether we're checking auth status
@@ -774,6 +814,15 @@ pub struct StromApp {
     block_thumbnail_loading: std::collections::HashSet<(strom_types::FlowId, String)>,
     /// Block ID and URL to show as inline QR code in the properties panel
     qr_inline: Option<(String, String)>,
+    /// Remote control links the server has been asked for but not yet answered,
+    /// by the block that asked. Kept as the pair rather than a formatted key so
+    /// nothing has to parse a block id back out of a string.
+    devtools_link_pending: std::collections::HashSet<(strom_types::FlowId, String)>,
+    /// Answers to those requests, in memory: a link is a credential.
+    devtools_link_inbox: devtools_links::LinkInbox,
+    /// The block whose link was handed out last, and what the server says
+    /// that link hands over.
+    devtools_link_warning: Option<(String, String)>,
     /// QR code texture cache (for properties popup)
     qr_cache: crate::qr::QrCache,
     /// Current recording filename per recorder block (flow_id, block_id) -> filename
@@ -783,6 +832,112 @@ pub struct StromApp {
         std::collections::HashMap<(strom_types::FlowId, String), instant::Instant>,
     /// Debounce state for live property updates: tracks last-sent time and any pending update
     /// Key: (element_id, property_name)
-    live_property_debounce:
-        std::collections::HashMap<(String, String), crate::properties::LivePropertyDebounce>,
+    live_property_debounce: std::collections::HashMap<
+        crate::properties::LivePropertyKey,
+        crate::properties::LivePropertyDebounce,
+    >,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MPEGTS_OUT: &str = "builtin.mpegtssrt_output";
+    const PUBLIC: Option<&str> = Some("relay.example.com:9000");
+
+    #[test]
+    fn listener_is_dialled_at_this_server() {
+        assert_eq!(
+            vlc_player_uri(MPEGTS_OUT, "srt://:5000?mode=listener&latency=200", None).as_deref(),
+            Some("srt://127.0.0.1:5000?latency=200&mode=caller")
+        );
+    }
+
+    #[test]
+    fn listener_playlist_is_unchanged() {
+        let uri = vlc_player_uri(MPEGTS_OUT, "srt://:5000?mode=listener", PUBLIC).unwrap();
+        assert_eq!(
+            generate_vlc_playlist(&uri, 1000, "My Flow"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<playlist xmlns="http://xspf.org/ns/0/" xmlns:vlc="http://www.videolan.org/vlc/playlist/ns/0/" version="1">
+  <title>Strom SRT Stream</title>
+  <trackList>
+    <track>
+      <location>srt://127.0.0.1:5000?mode=caller</location>
+      <title>My Flow (srt://127.0.0.1:5000?mode=caller)</title>
+      <extension application="http://www.videolan.org/vlc/playlist/0">
+        <vlc:option>network-caching=1000</vlc:option>
+      </extension>
+    </track>
+  </trackList>
+</playlist>
+"#
+        );
+    }
+
+    #[test]
+    fn caller_output_has_no_player_uri() {
+        assert_eq!(
+            vlc_player_uri(MPEGTS_OUT, "srt://192.0.2.1:5000?mode=caller", PUBLIC),
+            None
+        );
+    }
+
+    #[test]
+    fn relay_output_is_pulled_from_the_relay_with_passphrase() {
+        let uri = vlc_player_uri(
+            MPEGTS_OUT,
+            "srt+relay://cam1?passphrase=abcdefghijkl&latency=200",
+            PUBLIC,
+        );
+        assert_eq!(
+            uri.as_deref(),
+            Some("srt://relay.example.com:9000?streamid=cam1&passphrase=abcdefghijkl")
+        );
+        let playlist = generate_vlc_playlist(&uri.unwrap(), 1000, "Flow");
+        assert!(playlist.contains(
+            "<location>srt://relay.example.com:9000?streamid=cam1&amp;passphrase=abcdefghijkl</location>"
+        ));
+        assert!(
+            playlist.contains("<title>Flow (srt://relay.example.com:9000?streamid=cam1)</title>")
+        );
+        assert_eq!(playlist.matches("abcdefghijkl").count(), 1, "{playlist}");
+    }
+
+    #[test]
+    fn relay_output_without_passphrase() {
+        assert_eq!(
+            vlc_player_uri(MPEGTS_OUT, "srt+relay://cam1", PUBLIC).as_deref(),
+            Some("srt://relay.example.com:9000?streamid=cam1")
+        );
+    }
+
+    #[test]
+    fn relay_output_needs_the_public_address() {
+        assert_eq!(vlc_player_uri(MPEGTS_OUT, "srt+relay://cam1", None), None);
+    }
+
+    #[test]
+    fn invalid_relay_uri_has_no_player_uri() {
+        assert_eq!(
+            vlc_player_uri(MPEGTS_OUT, "srt+relay://cam1?mode=listener", PUBLIC),
+            None
+        );
+    }
+
+    #[test]
+    fn only_mpegts_output_qualifies() {
+        for id in [
+            "builtin.mpegtssrt_input",
+            "builtin.efpsrt_input",
+            "builtin.efpsrt_output",
+        ] {
+            assert_eq!(vlc_player_uri(id, "srt+relay://cam1", PUBLIC), None, "{id}");
+            assert_eq!(
+                vlc_player_uri(id, "srt://:5000?mode=listener", PUBLIC),
+                None,
+                "{id}"
+            );
+        }
+    }
 }

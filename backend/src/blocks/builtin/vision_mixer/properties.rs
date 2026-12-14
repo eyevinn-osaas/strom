@@ -5,7 +5,23 @@ use strom_types::vision_mixer::{
     Source, DEFAULT_DSK_INPUTS, DEFAULT_NUM_INPUTS, DEFAULT_NUM_PIPS, DEFAULT_SHOW_VU_METERS,
     MAX_DSK_INPUTS, MAX_NUM_INPUTS, MAX_NUM_PIPS, MIN_NUM_INPUTS,
 };
+use strom_types::FlowId;
 use strom_types::PropertyValue;
+
+/// Parse the owning flow id, injected as `_flow_id` by block expansion.
+///
+/// The overlay registries are keyed by it so flow teardown can find every
+/// registration this build made. Falls back to nil for the unit tests that
+/// build the block directly, without going through block expansion.
+pub fn parse_flow_id(properties: &HashMap<String, PropertyValue>) -> FlowId {
+    properties
+        .get("_flow_id")
+        .and_then(|v| match v {
+            PropertyValue::String(s) => FlowId::parse_str(s).ok(),
+            _ => None,
+        })
+        .unwrap_or_else(FlowId::nil)
+}
 
 /// Parse the number of DSK inputs from block properties (0-2).
 pub fn parse_num_dsk_inputs(properties: &HashMap<String, PropertyValue>) -> usize {
@@ -156,16 +172,49 @@ pub fn parse_input_labels(
     num_inputs: usize,
 ) -> Vec<String> {
     (0..num_inputs)
-        .map(|i| {
-            properties
-                .get(&format!("input_{}_label", i))
-                .and_then(|v| match v {
-                    PropertyValue::String(s) if !s.is_empty() => Some(s.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| format!("In {}", i + 1))
-        })
+        .map(|i| input_label_text(i, properties.get(&format!("input_{}_label", i))))
         .collect()
+}
+
+/// The text shown for input `i`: the label value, or "In N" when it is unset,
+/// empty or not a string.
+fn input_label_text(i: usize, value: Option<&PropertyValue>) -> String {
+    match value {
+        Some(PropertyValue::String(s)) if !s.is_empty() => s.clone(),
+        _ => format!("In {}", i + 1),
+    }
+}
+
+/// The input index an `input_N_label` property name refers to.
+pub fn label_property_input(name: &str) -> Option<usize> {
+    name.strip_prefix("input_")?
+        .strip_suffix("_label")?
+        .parse()
+        .ok()
+}
+
+/// Apply an `input_N_label` change to a running vision mixer, so the
+/// multiview redraws the new label on its next tick.
+pub fn apply_live_label(
+    flow_id: &FlowId,
+    block_instance_id: &str,
+    name: &str,
+    value: &PropertyValue,
+) -> Result<(), String> {
+    let input = label_property_input(name).ok_or("not an input label property")?;
+    if !matches!(value, PropertyValue::String(_)) {
+        return Err("value must be a string".to_string());
+    }
+    let state = super::overlay::get_overlay_state(flow_id, block_instance_id)
+        .ok_or("vision mixer is not running")?;
+    if !state.set_label(input, input_label_text(input, Some(value))) {
+        return Err(format!(
+            "input {} is beyond the configured {} inputs",
+            input + 1,
+            state.num_inputs
+        ));
+    }
+    Ok(())
 }
 
 /// Parse a resolution string property, returning (width, height).

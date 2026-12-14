@@ -44,16 +44,26 @@ jobs:
             echo "cache_ok=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # list-objects-v2 needs only s3:ListBucket, which the scoped service
-          # account has. NoSuchBucket / unreachable endpoint -> non-zero -> off.
-          if timeout 25 aws --endpoint-url "$SCCACHE_ENDPOINT" --region "$SCCACHE_REGION" \
-               --cli-connect-timeout 8 --cli-read-timeout 8 \
-               s3api list-objects-v2 --bucket "$SCCACHE_BUCKET" --max-keys 1 >/dev/null 2>&1; then
-            echo "sccache backend reachable - cache enabled"
-            echo "cache_ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::sccache backend unreachable or bucket missing - building WITHOUT compile cache"
+          # Probe a write, not just a list. When the MinIO drive fills up it
+          # keeps serving reads and health checks but rejects every PUT, so
+          # list-objects-v2 passes while sccache records a write error on every
+          # miss and the cache never fills (2026-08 to 2026-10, unnoticed).
+          # A fixed key is overwritten each run, so no delete is needed.
+          # NoSuchBucket / unreachable endpoint / denied write -> off.
+          probe() {
+            timeout 25 aws --endpoint-url "$SCCACHE_ENDPOINT" --region "$SCCACHE_REGION" \
+              --cli-connect-timeout 8 --cli-read-timeout 8 s3api "$@" >/dev/null 2>probe.err
+          }
+          echo "preflight $GITHUB_RUN_ID" > probe.txt
+          if ! probe list-objects-v2 --bucket "$SCCACHE_BUCKET" --max-keys 1; then
+            echo "::warning::sccache backend unreachable or bucket missing - building WITHOUT compile cache: $(tr '\n' ' ' < probe.err)"
             echo "cache_ok=false" >> "$GITHUB_OUTPUT"
+          elif ! probe put-object --bucket "$SCCACHE_BUCKET" --key preflight/probe --body probe.txt; then
+            echo "::warning::sccache backend rejects writes - building WITHOUT compile cache: $(tr '\n' ' ' < probe.err)"
+            echo "cache_ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "sccache backend reachable and writable - cache enabled"
+            echo "cache_ok=true" >> "$GITHUB_OUTPUT"
           fi
 
   build-frontend:
@@ -123,7 +133,7 @@ jobs:
             platform: windows
             target: x86_64-pc-windows-msvc
             binary_ext: ".exe"
-            features: ""
+            features: "efp"
           - os: macos-latest
             platform: macos
             target: aarch64-apple-darwin
@@ -158,11 +168,11 @@ jobs:
           if [ "$ARCH" = "aarch64" ]; then
             echo "ZIG_ARCH=aarch64" >> $GITHUB_ENV
             echo "ZIG_SHA256=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556" >> $GITHUB_ENV
-            echo "CZB_SHA256=6f86a78cf8be222ac08a68a944ffd8a1ef9d455c504097f0ffbd8bcfbe434a55" >> $GITHUB_ENV
+            echo "CZB_SHA256=25cf2cdc6cde848b33a761ff2cf46d1efe6ba7e1adfc4b6f3ee2d570cacb5419" >> $GITHUB_ENV
           else
             echo "ZIG_ARCH=x86_64" >> $GITHUB_ENV
             echo "ZIG_SHA256=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea" >> $GITHUB_ENV
-            echo "CZB_SHA256=6a014d41ba41ca4b69ca4c4819b9f78a41b0197b5d486904e31c1244e3686190" >> $GITHUB_ENV
+            echo "CZB_SHA256=6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59" >> $GITHUB_ENV
           fi
 
       - name: Cache Zig tarball (Linux)
@@ -177,7 +187,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: /tmp/cargo-zigbuild.tar.xz
-          key: cargo-zigbuild-0.22.3-linux-${{ env.ZIG_ARCH }}
+          key: cargo-zigbuild-0.23.4-linux-${{ env.ZIG_ARCH }}
 
       - name: Install Zig and cargo-zigbuild (Linux)
         if: startsWith(matrix.platform, 'linux')
@@ -197,7 +207,7 @@ jobs:
           sudo ln -sf /usr/local/zig-linux-${ZIG_ARCH}-${ZIG_VERSION}/zig /usr/local/bin/zig
           zig version
 
-          CZB_VERSION="0.22.3"
+          CZB_VERSION="0.23.4"
           CZB_TARGET="${ZIG_ARCH}-unknown-linux-gnu"
           CZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CZB_VERSION}/cargo-zigbuild-${CZB_TARGET}.tar.xz"
           if [ ! -s /tmp/cargo-zigbuild.tar.xz ] || ! echo "${CZB_SHA256}  /tmp/cargo-zigbuild.tar.xz" | sha256sum -c --quiet; then
@@ -233,30 +243,8 @@ jobs:
       # (freedesktop.org has bot protection that blocks CI downloads)
       - name: Install GStreamer (Windows)
         if: matrix.platform == 'windows'
-        run: |
-          $GSTREAMER_VERSION = "1.26.10"
-          $BASE_URL = "https://github.com/Eyevinn/strom/releases/download/gstreamer-deps"
-
-          # Download and install runtime from our GitHub mirror
-          Write-Host "Downloading GStreamer runtime from GitHub mirror..."
-          Invoke-WebRequest -Uri "$BASE_URL/gstreamer-1.0-msvc-x86_64-$GSTREAMER_VERSION.msi" -OutFile gstreamer.msi
-          Write-Host "Installing GStreamer runtime..."
-          Start-Process msiexec.exe -Wait -ArgumentList '/i gstreamer.msi /quiet /qn INSTALLDIR=D:\gstreamer'
-
-          # Download and install development files from our GitHub mirror
-          Write-Host "Downloading GStreamer development files from GitHub mirror..."
-          Invoke-WebRequest -Uri "$BASE_URL/gstreamer-1.0-devel-msvc-x86_64-$GSTREAMER_VERSION.msi" -OutFile gstreamer-devel.msi
-          Write-Host "Installing GStreamer development files..."
-          Start-Process msiexec.exe -Wait -ArgumentList '/i gstreamer-devel.msi /quiet /qn INSTALLDIR=D:\gstreamer'
-
-          # Install pkg-config via Chocolatey (still needed)
-          # --allow-empty-checksums needed because pkgconfiglite downloads from HTTP
-          choco install pkgconfiglite --yes --no-progress --allow-empty-checksums
-
-          # Set environment variables
-          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=D:\gstreamer\1.0\msvc_x86_64\" >> $env:GITHUB_ENV
-          echo "D:\gstreamer\1.0\msvc_x86_64\bin" >> $env:GITHUB_PATH
-          echo "PKG_CONFIG_PATH=D:\gstreamer\1.0\msvc_x86_64\lib\pkgconfig" >> $env:GITHUB_ENV
+        shell: pwsh
+        run: .github/scripts/install-gstreamer-windows.ps1 -Version 1.28.8
 
       # macOS: Install GStreamer via Homebrew
       # Set PKG_CONFIG_PATH to ensure correct library paths are found
@@ -289,7 +277,6 @@ jobs:
           else
             cargo zigbuild --release --package strom --target ${{ matrix.target }}.${{ matrix.glibc }}
           fi
-          cargo zigbuild --release --package strom-mcp-server --target ${{ matrix.target }}.${{ matrix.glibc }}
 
       # Non-Linux: Build with regular cargo
       - name: Build backend (non-Linux)
@@ -305,21 +292,12 @@ jobs:
           else
             cargo build --release --package strom --target ${{ matrix.target }}
           fi
-          cargo build --release --package strom-mcp-server --target ${{ matrix.target }}
 
       - name: Upload backend binary
         uses: actions/upload-artifact@v7
         with:
           name: strom-v${{ steps.version.outputs.version }}-${{ matrix.platform }}-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/strom${{ matrix.binary_ext }}
-          retention-days: 90
-          if-no-files-found: error
-
-      - name: Upload MCP server binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: strom-mcp-server-v${{ steps.version.outputs.version }}-${{ matrix.platform }}-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/strom-mcp-server${{ matrix.binary_ext }}
           retention-days: 90
           if-no-files-found: error
 
@@ -360,25 +338,16 @@ jobs:
           mv artifacts/strom-v${{ steps.version.outputs.version }}-windows-x86_64-pc-windows-msvc/strom.exe \
              release-assets/strom-v${{ steps.version.outputs.version }}-windows-x86_64.exe
 
-          mv artifacts/strom-mcp-server-v${{ steps.version.outputs.version }}-linux-x86_64-x86_64-unknown-linux-gnu/strom-mcp-server \
-             release-assets/strom-mcp-server-v${{ steps.version.outputs.version }}-linux-x86_64
-
-          mv artifacts/strom-mcp-server-v${{ steps.version.outputs.version }}-linux-arm64-aarch64-unknown-linux-gnu/strom-mcp-server \
-             release-assets/strom-mcp-server-v${{ steps.version.outputs.version }}-linux-aarch64
-
-          mv artifacts/strom-mcp-server-v${{ steps.version.outputs.version }}-macos-aarch64-apple-darwin/strom-mcp-server \
-             release-assets/strom-mcp-server-v${{ steps.version.outputs.version }}-macos-aarch64
-
-          mv artifacts/strom-mcp-server-v${{ steps.version.outputs.version }}-windows-x86_64-pc-windows-msvc/strom-mcp-server.exe \
-             release-assets/strom-mcp-server-v${{ steps.version.outputs.version }}-windows-x86_64.exe
-
-          chmod +x release-assets/strom-*-linux-* release-assets/strom-*-macos-* release-assets/strom-mcp-server-*-linux-* release-assets/strom-mcp-server-*-macos-*
+          chmod +x release-assets/strom-*-linux-* release-assets/strom-*-macos-*
           ls -lh release-assets/
 
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
           draft: false
-          prerelease: false
+          # A tag with a suffix (v0.8.0-alpha.1) is a prerelease and must not
+          # become the latest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: release-assets/*

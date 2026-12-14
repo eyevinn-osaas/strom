@@ -3,7 +3,7 @@
 # This builds the cefsrc/cefdemux/cefbin GStreamer elements for HTML overlay rendering.
 # Supports both amd64 and arm64 architectures.
 #
-# Uses Ubuntu 25.10 (Questing) to match the strom base image. This ensures the CEF
+# Uses Ubuntu 26.04 LTS (Resolute) to match the strom base image. This ensures the CEF
 # binaries are compatible with the same glibc and system libraries.
 #
 # Usage:
@@ -26,7 +26,7 @@ ARG CEF_VERSION=144.0.21+g4f5b28c+chromium-144.0.7559.248
 # Current gstcefsrc master (pinned to a full SHA for reproducibility).
 ARG GSTCEFSRC_REF=b63340852fc93b0ab67b07200e1ff44f59ba6769
 
-FROM ubuntu:questing AS builder
+FROM ubuntu:26.04 AS builder
 
 ARG TARGETARCH
 ARG CEF_VERSION
@@ -86,6 +86,26 @@ RUN git init gstcefsrc && \
     git fetch --depth 1 origin "${GSTCEFSRC_REF}" && \
     git checkout FETCH_HEAD
 
+# Strom's patch: a popup the page opens shares the element's CEF client, and
+# its closing was taken for the element's own browser closing. The page then
+# outlived its element on stop, still logged in and on the network.
+COPY popup-close.patch /build/popup-close.patch
+RUN cd /build/gstcefsrc && git apply /build/popup-close.patch
+
+# Strom's patch: an isolated request context per cefsrc, so HTML sources in one
+# process stop sharing cookies, storage and cache (isolated-context,
+# context-cache-path, persist-session-cookies). Upstream creates every browser
+# in the global context.
+COPY isolated-context.patch /build/isolated-context.patch
+RUN cd /build/gstcefsrc && git apply /build/isolated-context.patch
+
+# Strom's patch: strict-network answers Chromium's Local Network Access prompt
+# (deny when strict, allow otherwise) instead of leaving it to CEF's default,
+# and lets enable-features be repeated in GST_CEF_CHROME_EXTRA_FLAGS, which is
+# split on commas.
+COPY strict-network.patch /build/strict-network.patch
+RUN cd /build/gstcefsrc && git apply /build/strict-network.patch
+
 WORKDIR /build/gstcefsrc
 
 # Build gstcefsrc
@@ -136,6 +156,8 @@ RUN mkdir -p /output/lib/gstreamer-1.0 && \
     cp /build/libmallinfo_shim.so /output/lib/cef/ && \
     # Create version info file
     echo "CEF_VERSION=${CEF_VERSION}" > /output/version.txt && \
+    echo "GSTCEFSRC_REF=${GSTCEFSRC_REF}" >> /output/version.txt && \
+    echo "STROM_PATCHES=popup-close isolated-context strict-network" >> /output/version.txt && \
     echo "TARGETARCH=${TARGETARCH}" >> /output/version.txt && \
     echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /output/version.txt && \
     # List what was built
@@ -143,7 +165,7 @@ RUN mkdir -p /output/lib/gstreamer-1.0 && \
     find /output -type f -exec ls -lh {} \;
 
 # Final stage - minimal image for artifact extraction
-FROM ubuntu:questing AS export
+FROM ubuntu:26.04 AS export
 
 COPY --from=builder /output /output
 

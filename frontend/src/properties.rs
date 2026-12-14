@@ -3,7 +3,7 @@
 use crate::graph::PropertyTab;
 use egui::{Color32, ScrollArea, Ui};
 use strom_types::{
-    block::{EnumValue, ExposedProperty, DEFAULT_SRT_OUTPUT_URI},
+    block::{EnumValue, ExposedProperty},
     element::{ElementInfo, PropertyInfo, PropertyType},
     BlockDefinition, BlockInstance, Element, FlowId, PropertyValue,
 };
@@ -22,10 +22,33 @@ pub struct LivePropertyUpdate {
     /// Exposed property name (e.g. `ch1_pfl`, `fader_db`).
     pub property_name: String,
     pub value: PropertyValue,
+    /// Send only once the value has stopped changing for
+    /// [`LIVE_TEXT_SETTLE_MS`]. For free text: a URL typed into a live field
+    /// would otherwise go out a character at a time, and an HTML source would
+    /// load every prefix of it.
+    pub settle: bool,
 }
 
 /// Minimum interval between live property API calls for the same element+property.
 pub const LIVE_PROPERTY_DEBOUNCE_MS: u64 = 80;
+
+/// How long a settling value (free text) has to stay unchanged before it is
+/// sent.
+pub const LIVE_TEXT_SETTLE_MS: u64 = 700;
+
+/// Block definition IDs whose running pipeline can report RTP jitterbuffer
+/// statistics via `GET /api/flows/{id}/rtp-stats`.
+pub const RTP_STATS_BLOCK_DEFINITION_IDS: &[&str] = &["builtin.aes67_input", "builtin.whip_input"];
+
+/// Returns true if the given block definition ID can report RTP statistics.
+pub fn is_rtp_stats_block_def(definition_id: &str) -> bool {
+    RTP_STATS_BLOCK_DEFINITION_IDS.contains(&definition_id)
+}
+
+/// Which debounce entry an update belongs to: flow, block and property. The
+/// flow is part of it because block ids repeat across flows - copied flows
+/// keep theirs - and two blocks must never share a pending value.
+pub type LivePropertyKey = (FlowId, String, String);
 
 /// Debounce state for a single element+property combination.
 /// Tracks when the last API call was sent and stores any pending update
@@ -33,6 +56,8 @@ pub const LIVE_PROPERTY_DEBOUNCE_MS: u64 = 80;
 /// always delivered).
 pub struct LivePropertyDebounce {
     pub last_sent: instant::Instant,
+    /// When the pending value last changed.
+    pub last_input: instant::Instant,
     pub pending: Option<LivePropertyUpdate>,
 }
 
@@ -46,20 +71,25 @@ pub struct LivePropertyDebounce {
 /// now expired are flushed — this ensures the final slider value is always
 /// delivered even if no new `changed` event arrives.
 pub fn drain_live_updates(
-    debounce_map: &mut std::collections::HashMap<(String, String), LivePropertyDebounce>,
+    debounce_map: &mut std::collections::HashMap<LivePropertyKey, LivePropertyDebounce>,
     incoming: Vec<LivePropertyUpdate>,
 ) -> Vec<LivePropertyUpdate> {
     let now = instant::Instant::now();
     let interval = std::time::Duration::from_millis(LIVE_PROPERTY_DEBOUNCE_MS);
+    let settle = std::time::Duration::from_millis(LIVE_TEXT_SETTLE_MS);
     let mut to_send: Vec<LivePropertyUpdate> = Vec::new();
 
     // Keys that received a fresh incoming update this frame
-    let mut touched_keys: std::collections::HashSet<(String, String)> =
+    let mut touched_keys: std::collections::HashSet<LivePropertyKey> =
         std::collections::HashSet::new();
 
     // Process incoming updates
     for update in incoming {
-        let key = (update.block_id.clone(), update.property_name.clone());
+        let key = (
+            update.flow_id,
+            update.block_id.clone(),
+            update.property_name.clone(),
+        );
         touched_keys.insert(key.clone());
 
         let entry = debounce_map
@@ -67,10 +97,15 @@ pub fn drain_live_updates(
             .or_insert_with(|| LivePropertyDebounce {
                 // Set last_sent far enough in the past so the first update always goes through
                 last_sent: now - interval,
+                last_input: now,
                 pending: None,
             });
+        entry.last_input = now;
 
-        if now.duration_since(entry.last_sent) >= interval {
+        if update.settle {
+            // Never on the leading edge: wait for the typing to stop.
+            entry.pending = Some(update);
+        } else if now.duration_since(entry.last_sent) >= interval {
             // Enough time has passed — send immediately
             entry.last_sent = now;
             entry.pending = None;
@@ -83,10 +118,14 @@ pub fn drain_live_updates(
 
     // Flush any previously-pending updates whose interval has expired
     // (but skip keys we already handled above to avoid double-sends)
-    let expired_keys: Vec<(String, String)> = debounce_map
+    let expired_keys: Vec<LivePropertyKey> = debounce_map
         .iter()
         .filter(|(k, v)| v.pending.is_some() && !touched_keys.contains(*k))
         .filter(|(_, v)| now.duration_since(v.last_sent) >= interval)
+        .filter(|(_, v)| {
+            !v.pending.as_ref().is_some_and(|p| p.settle)
+                || now.duration_since(v.last_input) >= settle
+        })
         .map(|(k, _)| k.clone())
         .collect();
 
@@ -111,9 +150,9 @@ pub struct BlockInspectorResult {
     pub browse_streams_requested: bool,
     /// Whether browse NDI sources was requested (for NDI Input)
     pub browse_ndi_sources_requested: bool,
-    /// VLC playlist download requested (for MPEG-TS/SRT blocks) - contains (srt_uri, latency_ms)
+    /// VLC playlist download requested (for MPEG-TS/SRT blocks) - contains (VLC URL, latency_ms)
     pub vlc_playlist_requested: Option<(String, i32)>,
-    /// VLC playlist download-only requested (native mode) - contains (srt_uri, latency_ms)
+    /// VLC playlist download-only requested (native mode) - contains (VLC URL, latency_ms)
     #[cfg(not(target_arch = "wasm32"))]
     pub vlc_playlist_download_only: Option<(String, i32)>,
     /// WHEP player endpoint_id (for WHEP Output blocks) - used to construct full player URL
@@ -124,6 +163,10 @@ pub struct BlockInspectorResult {
     pub whip_ingest_url: Option<String>,
     /// Copy WHIP ingest URL to clipboard - contains endpoint_id
     pub copy_whip_url_requested: Option<String>,
+    /// Remote control link requested for an HTML source, to show as a QR code
+    pub devtools_qr_requested: Option<(FlowId, String)>,
+    /// Remote control link requested for an HTML source, to open in a tab
+    pub devtools_open_requested: Option<(FlowId, String)>,
     /// Show QR code for WHEP player URL - contains endpoint_id
     pub show_qr_whep: Option<String>,
     /// Show QR code for WHIP ingest URL - contains endpoint_id
@@ -136,6 +179,10 @@ pub struct BlockInspectorResult {
     pub recorder_download_requested: Option<String>,
     /// Vision mixer control page requested - contains (flow_id, block_id)
     pub vision_mixer_url: Option<(FlowId, String)>,
+    /// Replay operator page requested - contains (flow_id, replay group)
+    pub replay_page_url: Option<(FlowId, String)>,
+    /// Replay diagnostics page requested - contains (flow_id, replay group)
+    pub replay_diagnostics_url: Option<(FlowId, String)>,
     /// Live property updates to send to running pipeline elements
     pub live_property_updates: Vec<LivePropertyUpdate>,
     /// Inspector rendered a VideoDevice/AudioDevice property — caller should
@@ -143,6 +190,9 @@ pub struct BlockInspectorResult {
     pub local_devices_needed: bool,
     /// Inspector requested a forced re-scan of capture devices (↻ button).
     pub local_devices_refresh_requested: bool,
+    /// The user asked to fetch the server's capabilities (with its SRT
+    /// relays) again.
+    pub capabilities_refresh_requested: bool,
 }
 
 /// Side-channel collected by the property editor when it renders a
@@ -470,6 +520,7 @@ impl PropertyInspector {
         meter_data_store: &crate::meter::MeterDataStore,
         spectrum_data_store: &crate::spectrum::SpectrumDataStore,
         loudness_data_store: &crate::loudness::LoudnessDataStore,
+        audioprocessor_data_store: &crate::audioprocessor::AudioProcessorDataStore,
         latency_data_store: &crate::latency::LatencyDataStore,
         mediaplayer_data_store: &crate::mediaplayer::MediaPlayerDataStore,
         webrtc_stats_store: &crate::webrtc_stats::WebRtcStatsStore,
@@ -481,11 +532,14 @@ impl PropertyInspector {
         audio_devices: &[strom_types::discovery::DeviceResponse],
         local_devices_loading: bool,
         qr_inline: &mut Option<(String, String)>,
+        devtools_link_warning: Option<&(String, String)>,
         qr_cache: &mut crate::qr::QrCache,
         recorder_filename: Option<&str>,
         recorder_start_time: Option<instant::Instant>,
         block_thumbnail: Option<&egui::TextureHandle>,
         taken_endpoint_ids: &std::collections::HashSet<String>,
+        taken_srt_relay_ids: &crate::srt_relay::TakenRelayIds,
+        capabilities: &crate::capabilities::CapabilitiesState,
     ) -> BlockInspectorResult {
         let block_id = block.id.clone();
         let mut result = BlockInspectorResult::default();
@@ -535,15 +589,34 @@ impl PropertyInspector {
                 }
             });
 
+            // SRT blocks: the address the other side dials (listener and
+            // relay), with copy, QR and VLC actions.
+            let srt_ctx = strom_types::srt_relay::srt_relay_role(&definition.id).and_then(|role| {
+                let uri_prop = definition
+                    .exposed_properties
+                    .iter()
+                    .find(|p| p.name == "srt_uri")?;
+                Some(crate::srt_editor::SrtEditorContext::new(
+                    definition,
+                    uri_prop,
+                    flow_id,
+                    role,
+                    capabilities,
+                    taken_srt_relay_ids,
+                ))
+            });
+            let has_srt_actions = srt_ctx
+                .as_ref()
+                .is_some_and(|ctx| crate::srt_editor::has_connect_actions(block, ctx));
+
             // Check if this block type has action buttons
-            let has_action_buttons = matches!(
+            let has_action_buttons = has_srt_actions || matches!(
                 definition.id.as_str(),
                 "builtin.aes67_input"
                     | "builtin.ndi_input"
                     | "builtin.glcompositor"
                     | "builtin.compositor"
                     | "builtin.media_player"
-                    | "builtin.mpegtssrt_output"
                     | "builtin.vision_mixer"
                     | "builtin.whep_output"
                     | "builtin.whip_input"
@@ -590,61 +663,105 @@ impl PropertyInspector {
                 crate::app::set_local_storage("open_compositor_editor", &block.id);
             }
 
-            // Edit Playlist button for media player blocks
+            // Edit Playlist button for media player blocks (a timeline player
+            // has a source, not a playlist)
             if definition.id == "builtin.media_player"
+                && !is_timeline_player(block)
                 && ui.button(format!("{} Playlist", egui_phosphor::regular::PLAYLIST)).clicked()
             {
                 crate::app::set_local_storage("open_playlist_editor", &block.id);
             }
 
             // Edit Routing Matrix button for Audio Router blocks
-            if definition.id == "builtin.audiorouter"
+            if crate::audiorouter::has_routing_matrix(definition)
                 && ui.button(format!("{} Routing", egui_phosphor::regular::GRAPH)).clicked()
             {
                 crate::app::set_local_storage("open_routing_editor", &block.id);
             }
 
-            // Download VLC Playlist button for MPEG-TS/SRT output blocks (only in listener mode)
-            if definition.id == "builtin.mpegtssrt_output" {
-                // Get SRT URI from block properties
-                let srt_uri = block
-                    .properties
-                    .get("srt_uri")
-                    .and_then(|v| match v {
-                        PropertyValue::String(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| DEFAULT_SRT_OUTPUT_URI.to_string());
+            if let (true, Some(ctx)) = (has_srt_actions, &srt_ctx) {
+                let outcome = crate::srt_editor::show_connect_actions(ui, block, ctx, qr_cache);
+                outcome.apply_to(&mut result);
+            }
 
-                // Only show buttons if in listener mode (VLC can connect to us)
-                // Default SRT mode is caller, so we need explicit mode=listener
-                if srt_uri.contains("mode=listener") {
-                    // Use fixed network-caching for VLC (not tied to SRT buffer latency)
-                    // 1000ms is a reasonable default for smooth playback
-                    let network_caching_ms = 1000;
+            // Remote control for HTML sources. The link is minted by the
+            // server on demand rather than derived here: only the server knows
+            // which browser this block is rendering, and the link is
+            // short-lived, so there is nothing to precompute.
+            if definition.id == "builtin.html_input" {
+                let allowed = matches!(
+                    block.properties.get("remote_control"),
+                    Some(PropertyValue::Bool(true))
+                );
 
-                    ui.horizontal(|ui| {
-                        // Open in VLC button (saves and opens automatically in native mode)
-                        if ui
-                            .button(format!("{} Open in VLC", egui_phosphor::regular::PLAY))
-                            .on_hover_text("Download XSPF playlist and open in VLC")
-                            .clicked()
-                        {
-                            result.vlc_playlist_requested =
-                                Some((srt_uri.clone(), network_caching_ms));
-                        }
-
-                        // Download-only button (native mode only - lets user save to specific location)
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if ui
-                            .button(format!("{} Download", egui_phosphor::regular::DOWNLOAD_SIMPLE))
-                            .on_hover_text("Download XSPF playlist file")
-                            .clicked()
-                        {
-                            result.vlc_playlist_download_only =
-                                Some((srt_uri.clone(), network_caching_ms));
-                        }
+                ui.add_space(4.0);
+                if let Some(flow_id) = flow_id {
+                    ui.add_enabled_ui(allowed, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(egui_phosphor::regular::QR_CODE)
+                                .on_hover_text("Show a QR code to open this page from a phone")
+                                .clicked()
+                            {
+                                result.devtools_qr_requested =
+                                    Some((flow_id, block_id.clone()));
+                            }
+                            if ui
+                                .button(format!(
+                                    "{} Remote control",
+                                    egui_phosphor::regular::ARROW_SQUARE_OUT
+                                ))
+                                .on_hover_text(
+                                    "Open this page in a browser tab and click in it - the \
+                                     page that is on air, so a login lands where it is needed",
+                                )
+                                .clicked()
+                            {
+                                result.devtools_open_requested =
+                                    Some((flow_id, block_id.clone()));
+                            }
+                        });
                     });
+                    if !allowed {
+                        ui.label(
+                            egui::RichText::new(
+                                "Turn on Remote Control above to hand out a link.",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    }
+                } else {
+                    ui.add_enabled_ui(false, |ui| {
+                        ui.button(format!(
+                            "{} Remote control",
+                            egui_phosphor::regular::ARROW_SQUARE_OUT
+                        ))
+                        .on_hover_text("Start the flow to control the page");
+                    });
+                }
+
+                // The minted link arrives a frame or two later and lands here.
+                if let Some((_, ref url)) =
+                    qr_inline.as_ref().filter(|(bid, _)| bid == &block_id)
+                {
+                    ui.add_space(4.0);
+                    if let Some(texture) = qr_cache.get_or_create(ui.ctx(), url) {
+                        ui.image(egui::load::SizedTexture::new(
+                            texture.id(),
+                            egui::vec2(200.0, 200.0),
+                        ));
+                    }
+                    ui.label(egui::RichText::new(url.as_str()).monospace().small());
+                }
+                // What the link hands over, in the server's words: it differs
+                // between filtered and full DevTools mode, and with whether
+                // sources share a browser context.
+                if let Some((_, warning)) =
+                    devtools_link_warning.filter(|(bid, _)| bid == &block_id)
+                {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(warning.as_str()).weak().small());
                 }
             }
 
@@ -722,6 +839,40 @@ impl PropertyInspector {
                     {
                         result.vision_mixer_url = Some((fid, block.id.clone()));
                     }
+                }
+            }
+
+            // Open the replay operator page for the block's replay group
+            if definition.id == "builtin.media_player" && is_timeline_player(block) {
+                if let Some(fid) = flow_id {
+                    let group =
+                        strom_types::mediaplayer::timeline_group(&block.properties, &block.id);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!(
+                                "{} Replay",
+                                egui_phosphor::regular::ARROW_SQUARE_OUT
+                            ))
+                            .on_hover_text(format!(
+                                "Open the replay control page for group '{}' in browser",
+                                group
+                            ))
+                            .clicked()
+                        {
+                            result.replay_page_url = Some((fid, group.clone()));
+                        }
+                        if ui
+                            .button(format!("{} Diagnostics", egui_phosphor::regular::GAUGE))
+                            .on_hover_text(format!(
+                                "Open the replay diagnostics page for group '{}' in browser \
+                                 (latency, live edge, gaps, decoding)",
+                                group
+                            ))
+                            .clicked()
+                        {
+                            result.replay_diagnostics_url = Some((fid, group.clone()));
+                        }
+                    });
                 }
             }
 
@@ -805,7 +956,7 @@ impl PropertyInspector {
                 .show(ui, |ui| {
                     if !definition.exposed_properties.is_empty() {
                         // Special handling for Audio Router - show only relevant properties
-                        if definition.id == "builtin.audiorouter" {
+                        if crate::audiorouter::has_routing_matrix(definition) {
                             Self::show_audiorouter_properties(
                                 ui,
                                 block,
@@ -813,6 +964,7 @@ impl PropertyInspector {
                                 flow_id,
                                 network_interfaces,
                                 available_channels,
+                                &mut result,
                             );
                         } else if definition.id == "builtin.mixer" {
                             Self::show_mixer_properties(
@@ -833,6 +985,9 @@ impl PropertyInspector {
                             // Build skip-set for blocks whose property panel
                             // grows with a count property: hide entries for
                             // slots beyond the configured count.
+                            // (Properties that depend on another property's
+                            // value use `visible_when` instead, which
+                            // `show_exposed_property` evaluates for every block.)
                             let skip_set = if definition.id == "builtin.vision_mixer" {
                                 Some(Self::vision_mixer_skip_set(block))
                             } else {
@@ -845,6 +1000,45 @@ impl PropertyInspector {
                                         continue;
                                     }
                                 }
+                                // Local Input lists its video settings first, then
+                                // its audio settings; a separator divides the two.
+                                if definition.id == "builtin.local_input"
+                                    && exposed_prop.name == "audio_device"
+                                {
+                                    ui.separator();
+                                }
+                                // SRT blocks: the connection editor over srt_uri
+                                // (see `crate::srt_editor`), as its own section.
+                                let srt_role =
+                                    strom_types::srt_relay::srt_relay_role(&definition.id);
+                                if let (Some(role), "srt_uri") =
+                                    (srt_role, exposed_prop.name.as_str())
+                                {
+                                    let ctx = crate::srt_editor::SrtEditorContext::new(
+                                        definition,
+                                        exposed_prop,
+                                        flow_id,
+                                        role,
+                                        capabilities,
+                                        taken_srt_relay_ids,
+                                    );
+                                    ui.separator();
+                                    let outcome =
+                                        crate::srt_editor::show_connection(ui, block, &ctx);
+                                    outcome.apply_to(&mut result);
+                                    // Warn when the SRT mode cannot work on
+                                    // this Strom's network.
+                                    let uri = block
+                                        .properties
+                                        .get("srt_uri")
+                                        .or(exposed_prop.default_value.as_ref());
+                                    if let Some(PropertyValue::String(uri)) = uri {
+                                        crate::srt_reachability::show(ui, uri, capabilities);
+                                    }
+                                    ui.separator();
+                                    continue;
+                                }
+
                                 let changed = Self::show_exposed_property(
                                     ui,
                                     block,
@@ -877,6 +1071,10 @@ impl PropertyInspector {
                                                     block_id: block.id.clone(),
                                                     property_name: exposed_prop.name.clone(),
                                                     value,
+                                                    settle: matches!(
+                                                        exposed_prop.property_type,
+                                                        strom_types::block::PropertyType::String
+                                                    ),
                                                 },
                                             );
                                         }
@@ -960,6 +1158,28 @@ impl PropertyInspector {
                         }
                     }
 
+                    // Show meters for Audio Processor blocks
+                    if definition.id == strom_types::audioprocessor::BLOCK_ID {
+                        ui.separator();
+                        if let Some(flow_id) = flow_id {
+                            if ui.button("Reset Integrated Loudness").clicked() {
+                                result.loudness_reset_requested =
+                                    Some((flow_id, block.id.clone()));
+                            }
+                        }
+                        match flow_id.and_then(|fid| audioprocessor_data_store.get(&fid, &block.id)) {
+                            Some(data) => crate::audioprocessor::show_full(ui, data),
+                            None => {
+                                ui.colored_label(
+                                    Color32::from_rgb(200, 200, 100),
+                                    "No meter data available",
+                                );
+                                ui.add_space(4.0);
+                                ui.small("Meters appear when audio is flowing through this block.");
+                            }
+                        }
+                    }
+
                     // Show loudness visualization for loudness blocks
                     if definition.id == "builtin.loudness" {
                         ui.separator();
@@ -986,8 +1206,9 @@ impl PropertyInspector {
                         }
                     }
 
-                    // Show media player controls for media player blocks
-                    if definition.id == "builtin.media_player" {
+                    // Show media player controls for media player blocks. A
+                    // timeline player is controlled through its group's page.
+                    if definition.id == "builtin.media_player" && !is_timeline_player(block) {
                         ui.separator();
                         if let Some(flow_id) = flow_id {
                             if let Some(player_data) =
@@ -1015,7 +1236,9 @@ impl PropertyInspector {
                     }
 
                     // Show recording status, duration counter, and split button for recorder blocks
-                    if definition.id == "builtin.recorder" {
+                    if definition.id == "builtin.recorder"
+                        || definition.id == "builtin.liverecorder"
+                    {
                         ui.separator();
                         if let Some(start) = recorder_start_time {
                             let elapsed = start.elapsed();
@@ -1214,16 +1437,15 @@ impl PropertyInspector {
                         }
                     }
 
-                    // Show RTP statistics for AES67 input blocks
-                    if definition.id == "builtin.aes67_input" {
+                    // Show statistics for any block that reports them, plus a
+                    // hint for block types that can report them but have none yet
+                    let block_stats = rtp_stats.and_then(|s| {
+                        s.blocks.iter().find(|bs| bs.block_instance_id == block.id)
+                    });
+                    if block_stats.is_some() || is_rtp_stats_block_def(&definition.id) {
                         ui.separator();
-                        ui.heading("📊 RTP Statistics");
+                        ui.heading("📊 Statistics");
                         ui.add_space(4.0);
-
-                        // Find RTP stats for this block
-                        let block_stats = rtp_stats.and_then(|s| {
-                            s.blocks.iter().find(|bs| bs.block_instance_id == block.id)
-                        });
 
                         if let Some(block_stats) = block_stats {
                             // Group stats by jitterbuffer/SSRC
@@ -1267,7 +1489,7 @@ impl PropertyInspector {
                                         for stat in &block_stats.stats {
                                             let label = ui.label(&stat.metadata.display_name);
                                             label.on_hover_text(&stat.metadata.description);
-                                            let formatted = stat.value.format();
+                                            let formatted = stat.format_value();
                                             ui.monospace(&formatted);
                                             ui.end_row();
                                         }
@@ -1294,7 +1516,7 @@ impl PropertyInspector {
                                                             .unwrap_or(&stat.metadata.display_name);
                                                         let label = ui.label(display_name);
                                                         label.on_hover_text(&stat.metadata.description);
-                                                        let formatted = stat.value.format();
+                                                        let formatted = stat.format_value();
                                                         ui.monospace(&formatted);
                                                         ui.end_row();
                                                     }
@@ -1302,13 +1524,17 @@ impl PropertyInspector {
                                         });
                                 }
                             }
+                        } else if rtp_stats.is_some() {
+                            // Flow is running but this block has nothing to report yet
+                            // (e.g. no stream received so far)
+                            ui.small("Statistics appear once the block receives a stream.");
                         } else {
                             ui.colored_label(
                                 Color32::from_rgb(200, 200, 100),
                                 "⚠ Statistics are only available when the flow is running",
                             );
                             ui.add_space(4.0);
-                            ui.small("Start the flow to see RTP jitterbuffer statistics.");
+                            ui.small("Start the flow to see this block's statistics.");
                         }
                     }
 
@@ -1322,7 +1548,9 @@ impl PropertyInspector {
     }
 
     /// Skip per-input labels for slots beyond the configured `num_inputs`
-    /// so the property panel shows just the inputs in use.
+    /// so the property panel shows just the inputs in use. This stays
+    /// hand-written: "slot index below a count" is a range, not the flat
+    /// value list a `visible_when` condition holds.
     fn vision_mixer_skip_set(block: &BlockInstance) -> std::collections::HashSet<String> {
         use strom_types::vision_mixer::{DEFAULT_NUM_INPUTS, MAX_NUM_INPUTS};
 
@@ -1423,6 +1651,7 @@ impl PropertyInspector {
                     | "force_live"
                     | "latency"
                     | "min_upstream_latency"
+                    | "sample_rate"
                     | "monitor_fader"
             ) {
                 config_idx.push(i);
@@ -1870,6 +2099,10 @@ impl PropertyInspector {
                             block_id: block.id.clone(),
                             property_name: exposed_prop.name.clone(),
                             value,
+                            settle: matches!(
+                                exposed_prop.property_type,
+                                strom_types::block::PropertyType::String
+                            ),
                         });
                     }
                 }
@@ -1878,6 +2111,7 @@ impl PropertyInspector {
     }
 
     /// Show Audio Router properties with filtered view.
+    #[allow(clippy::too_many_arguments)]
     fn show_audiorouter_properties(
         ui: &mut Ui,
         block: &mut BlockInstance,
@@ -1885,7 +2119,62 @@ impl PropertyInspector {
         flow_id: Option<strom_types::FlowId>,
         network_interfaces: &[strom_types::NetworkInterfaceInfo],
         available_channels: &[strom_types::api::AvailableOutput],
+        result: &mut BlockInspectorResult,
     ) {
+        /// Render one property and, if it changed and is declared live, queue
+        /// the write to the running pipeline.
+        ///
+        /// The generic property view does this inline; this view lays its
+        /// properties out by hand and used to drop the `changed` flag on the
+        /// floor, so a live property here only took effect on the next save.
+        #[allow(clippy::too_many_arguments)]
+        fn render(
+            ui: &mut Ui,
+            block: &mut BlockInstance,
+            prop: &ExposedProperty,
+            definition: &BlockDefinition,
+            flow_id: Option<strom_types::FlowId>,
+            network_interfaces: &[strom_types::NetworkInterfaceInfo],
+            available_channels: &[strom_types::api::AvailableOutput],
+            result: &mut BlockInspectorResult,
+        ) {
+            let mut sink = DevicePickerActions::default();
+            let changed = PropertyInspector::show_exposed_property(
+                ui,
+                block,
+                prop,
+                definition,
+                flow_id,
+                network_interfaces,
+                available_channels,
+                &[],
+                &[],
+                false,
+                &std::collections::HashSet::new(),
+                &mut sink,
+            );
+            if !(changed && prop.live) {
+                return;
+            }
+            let (Some(flow_id), Some(value)) = (
+                flow_id,
+                block
+                    .properties
+                    .get(&prop.name)
+                    .or(prop.default_value.as_ref())
+                    .cloned(),
+            ) else {
+                return;
+            };
+            result.live_property_updates.push(LivePropertyUpdate {
+                flow_id,
+                block_id: block.id.clone(),
+                property_name: prop.name.clone(),
+                value,
+                settle: matches!(prop.property_type, strom_types::block::PropertyType::String),
+            });
+        }
+
         // Helper to get property value (from block or default)
         let get_uint_prop = |name: &str| -> usize {
             block
@@ -1921,8 +2210,7 @@ impl PropertyInspector {
             .iter()
             .find(|p| p.name == "num_inputs")
         {
-            let mut sink = DevicePickerActions::default();
-            Self::show_exposed_property(
+            render(
                 ui,
                 block,
                 prop,
@@ -1930,11 +2218,7 @@ impl PropertyInspector {
                 flow_id,
                 network_interfaces,
                 available_channels,
-                &[],
-                &[],
-                false,
-                &std::collections::HashSet::new(),
-                &mut sink,
+                result,
             );
         }
 
@@ -1946,8 +2230,7 @@ impl PropertyInspector {
                 .iter()
                 .find(|p| p.name == prop_name)
             {
-                let mut sink = DevicePickerActions::default();
-                Self::show_exposed_property(
+                render(
                     ui,
                     block,
                     prop,
@@ -1955,11 +2238,7 @@ impl PropertyInspector {
                     flow_id,
                     network_interfaces,
                     available_channels,
-                    &[],
-                    &[],
-                    false,
-                    &std::collections::HashSet::new(),
-                    &mut sink,
+                    result,
                 );
             }
         }
@@ -1974,8 +2253,7 @@ impl PropertyInspector {
             .iter()
             .find(|p| p.name == "num_outputs")
         {
-            let mut sink = DevicePickerActions::default();
-            Self::show_exposed_property(
+            render(
                 ui,
                 block,
                 prop,
@@ -1983,11 +2261,7 @@ impl PropertyInspector {
                 flow_id,
                 network_interfaces,
                 available_channels,
-                &[],
-                &[],
-                false,
-                &std::collections::HashSet::new(),
-                &mut sink,
+                result,
             );
         }
 
@@ -1999,8 +2273,7 @@ impl PropertyInspector {
                 .iter()
                 .find(|p| p.name == prop_name)
             {
-                let mut sink = DevicePickerActions::default();
-                Self::show_exposed_property(
+                render(
                     ui,
                     block,
                     prop,
@@ -2008,17 +2281,47 @@ impl PropertyInspector {
                     flow_id,
                     network_interfaces,
                     available_channels,
-                    &[],
-                    &[],
-                    false,
-                    &std::collections::HashSet::new(),
-                    &mut sink,
+                    result,
                 );
             }
         }
 
         // Note: routing_matrix property is NOT shown as a text field
-        // The modal routing editor handles all routing configuration
+        // The modal routing editor handles all routing configuration.
+
+        // Anything else the block exposes. The channel-count properties above
+        // are laid out by hand because their number follows num_inputs /
+        // num_outputs; the rest are rendered generically so a block can add a
+        // property without also having to be added here. `builtin.audiorouter`
+        // has none of these, so its inspector is unchanged.
+        let laid_out_by_hand = |name: &str| {
+            name == "num_inputs"
+                || name == "num_outputs"
+                || name == "routing_matrix"
+                || name.starts_with("input_") && name.ends_with("_channels")
+                || name.starts_with("output_") && name.ends_with("_channels")
+        };
+        let extra: Vec<&ExposedProperty> = definition
+            .exposed_properties
+            .iter()
+            .filter(|p| !laid_out_by_hand(&p.name))
+            .collect();
+        if !extra.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            for prop in extra {
+                render(
+                    ui,
+                    block,
+                    prop,
+                    definition,
+                    flow_id,
+                    network_interfaces,
+                    available_channels,
+                    result,
+                );
+            }
+        }
     }
 
     /// Show an exposed property editor. Returns true if the value was changed.
@@ -2037,6 +2340,11 @@ impl PropertyInspector {
         taken_endpoint_ids: &std::collections::HashSet<String>,
         device_picker_actions: &mut DevicePickerActions,
     ) -> bool {
+        // A property whose `visible_when` is false does not apply with the
+        // block's current settings; its stored value is kept for later.
+        if !exposed_prop.is_visible(&block.properties, &definition.exposed_properties) {
+            return false;
+        }
         let prop_name = &exposed_prop.name;
         let display_label = &exposed_prop.label;
         let default_value = exposed_prop.default_value.as_ref();
@@ -2162,7 +2470,12 @@ impl PropertyInspector {
                         // Check property type for special handling
                         match &exposed_prop.property_type {
                             strom_types::block::PropertyType::Enum { values } => {
-                                Self::show_block_enum_editor(ui, &mut value, values)
+                                let offered = offered_enum_values(
+                                    values,
+                                    &block.properties,
+                                    &definition.exposed_properties,
+                                );
+                                Self::show_block_enum_editor(ui, &mut value, values, &offered)
                             }
                             strom_types::block::PropertyType::NetworkInterface => {
                                 Self::show_network_interface_editor(
@@ -2174,25 +2487,30 @@ impl PropertyInspector {
                             strom_types::block::PropertyType::Device { category } => {
                                 device_picker_actions.needed = true;
                                 use strom_types::discovery::DeviceCategory;
-                                let (devices, kind_label): (&[_], &str) = match category {
+                                // The audio list holds inputs and outputs.
+                                let of_category = |list| devices_of(list, *category);
+                                let (devices, kind_label) = match category {
                                     DeviceCategory::VideoSource => {
-                                        (video_devices, "video source")
+                                        (of_category(video_devices), "video source")
                                     }
                                     DeviceCategory::AudioSource => {
-                                        (audio_devices, "audio source")
+                                        (of_category(audio_devices), "audio source")
+                                    }
+                                    DeviceCategory::AudioSink => {
+                                        (of_category(audio_devices), "audio output")
                                     }
                                     // No UI lists for these yet — picker will
                                     // show an empty list with the refresh
                                     // button, which is intentional until we
                                     // wire up extra fetches.
-                                    DeviceCategory::AudioSink
-                                    | DeviceCategory::NetworkSource
-                                    | DeviceCategory::Other => (&[], "device"),
+                                    DeviceCategory::NetworkSource | DeviceCategory::Other => {
+                                        (Vec::new(), "device")
+                                    }
                                 };
                                 Self::show_local_device_editor(
                                     ui,
                                     &mut value,
-                                    devices,
+                                    &devices,
                                     kind_label,
                                     local_devices_loading,
                                     device_picker_actions,
@@ -2246,7 +2564,11 @@ impl PropertyInspector {
         // Show description
         if !exposed_prop.description.is_empty() {
             ui.indent(prop_name, |ui| {
-                ui.small(&exposed_prop.description);
+                // Wrap explicitly: inside the inspector's two-way scroll area
+                // a label extends sideways and runs off the panel instead.
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&exposed_prop.description).small()).wrap(),
+                );
             });
         }
 
@@ -2392,7 +2714,11 @@ impl PropertyInspector {
         // Show description
         if !prop_info.description.is_empty() {
             ui.indent(prop_name, |ui| {
-                ui.small(&prop_info.description);
+                // Wrap explicitly: inside the inspector's two-way scroll area
+                // a label extends sideways and runs off the panel instead.
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&prop_info.description).small()).wrap(),
+                );
             });
         }
 
@@ -2496,7 +2822,11 @@ impl PropertyInspector {
         // Show description
         if !prop_info.description.is_empty() {
             ui.indent(prop_name, |ui| {
-                ui.small(&prop_info.description);
+                // Wrap explicitly: inside the inspector's two-way scroll area
+                // a label extends sideways and runs off the panel instead.
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&prop_info.description).small()).wrap(),
+                );
             });
         }
 
@@ -2528,11 +2858,15 @@ impl PropertyInspector {
         }
     }
 
-    /// Show enum editor for block properties with labels.
+    /// Show enum editor for block properties with labels. The dropdown lists
+    /// `offered`, the options that apply with the block's current settings.
+    /// A current value that the settings rule out is still shown, marked
+    /// invalid, rather than changed behind the operator's back.
     fn show_block_enum_editor(
         ui: &mut Ui,
         value: &mut PropertyValue,
         enum_values: &[EnumValue],
+        offered: &[&EnumValue],
     ) -> bool {
         // Normalize numeric values to strings so they match enum variant values.
         // This handles values deserialized from JSON as Int/UInt (e.g. `4` instead of `"4"`).
@@ -2545,17 +2879,26 @@ impl PropertyInspector {
             let mut changed = false;
 
             // Find the label for the current value
-            let current_label = enum_values
-                .iter()
-                .find(|ev| ev.value == *s)
+            let current = enum_values.iter().find(|ev| ev.value == *s);
+            let current_label = current
                 .and_then(|ev| ev.label.as_ref())
                 .cloned()
                 .unwrap_or_else(|| s.clone());
+            let ruled_out = current.and_then(|ev| {
+                ev.visible_when
+                    .as_ref()
+                    .filter(|_| !offered.iter().any(|o| o.value == ev.value))
+            });
+            let selected_text = match ruled_out {
+                Some(_) => egui::RichText::new(format!("{} (invalid)", current_label))
+                    .color(Color32::from_rgb(230, 80, 80)),
+                None => egui::RichText::new(current_label),
+            };
 
-            egui::ComboBox::from_id_salt(ui.next_auto_id())
-                .selected_text(&current_label)
+            let response = egui::ComboBox::from_id_salt(ui.next_auto_id())
+                .selected_text(selected_text)
                 .show_ui(ui, |ui| {
-                    for enum_val in enum_values {
+                    for enum_val in offered {
                         // Display label if available, otherwise just the value
                         let display_text = enum_val.label.as_deref().unwrap_or(&enum_val.value);
 
@@ -2568,6 +2911,12 @@ impl PropertyInspector {
                         }
                     }
                 });
+            if let Some(condition) = ruled_out {
+                response.response.on_hover_text(format!(
+                    "This value applies only when {}. The flow uses the default instead; pick another value.",
+                    condition.describe()
+                ));
+            }
             changed
         } else {
             false
@@ -2649,7 +2998,7 @@ impl PropertyInspector {
     fn show_local_device_editor(
         ui: &mut Ui,
         value: &mut PropertyValue,
-        devices: &[strom_types::discovery::DeviceResponse],
+        devices: &[&strom_types::discovery::DeviceResponse],
         kind_label: &str,
         loading: bool,
         actions: &mut DevicePickerActions,
@@ -2673,7 +3022,7 @@ impl PropertyInspector {
                 devices
                     .iter()
                     .find(|d| d.id == *s)
-                    .map(device_label)
+                    .map(|d| device_label(d))
                     .unwrap_or_else(|| format!("{} (not found — refresh)", s))
             };
 
@@ -2875,5 +3224,221 @@ impl PropertyInspector {
                 (PropertyValue::Bool(b), _) => ui.checkbox(b, "").changed(),
             }
         }
+    }
+}
+
+/// The options of an enum property that apply with the block's current
+/// `properties` (each option's `visible_when`).
+fn offered_enum_values<'a>(
+    values: &'a [EnumValue],
+    properties: &std::collections::HashMap<String, PropertyValue>,
+    exposed: &[ExposedProperty],
+) -> Vec<&'a EnumValue> {
+    values
+        .iter()
+        .filter(|v| v.is_visible(properties, exposed))
+        .collect()
+}
+
+/// The devices in `list` of `category`, by reference: the property panel
+/// draws every frame, so it does not copy the lists it filters.
+fn devices_of(
+    list: &[strom_types::discovery::DeviceResponse],
+    category: strom_types::discovery::DeviceCategory,
+) -> Vec<&strom_types::discovery::DeviceResponse> {
+    list.iter().filter(|d| d.category == category).collect()
+}
+
+/// Whether a Media Player block is in timeline mode, where the playlist
+/// editor and transport controls do not apply.
+pub(crate) fn is_timeline_player(block: &BlockInstance) -> bool {
+    strom_types::mediaplayer::PlayerMode::from_properties(&block.properties)
+        == Ok(strom_types::mediaplayer::PlayerMode::Timeline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    fn update(value: &str, settle: bool) -> LivePropertyUpdate {
+        LivePropertyUpdate {
+            flow_id: FlowId::nil(),
+            block_id: "html1".to_string(),
+            property_name: "url".to_string(),
+            value: PropertyValue::String(value.to_string()),
+            settle,
+        }
+    }
+
+    #[test]
+    fn typed_text_goes_out_once_the_typing_stops() {
+        let mut map = HashMap::new();
+        // Every keystroke of an address, one frame each.
+        for prefix in ["h", "ht", "htt", "http", "https://example.com"] {
+            assert!(
+                drain_live_updates(&mut map, vec![update(prefix, true)]).is_empty(),
+                "{} was sent while still being typed",
+                prefix
+            );
+        }
+        // Nothing new arrives, but the settle time has not passed yet.
+        assert!(drain_live_updates(&mut map, vec![]).is_empty());
+
+        // Once it has, only the finished value is sent.
+        let key = (FlowId::nil(), "html1".to_string(), "url".to_string());
+        let past = instant::Instant::now() - Duration::from_millis(LIVE_TEXT_SETTLE_MS + 50);
+        let entry = map.get_mut(&key).unwrap();
+        entry.last_input = past;
+        entry.last_sent = past;
+        let sent = drain_live_updates(&mut map, vec![]);
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(&sent[0].value, PropertyValue::String(s) if s == "https://example.com"));
+    }
+
+    #[test]
+    fn the_same_block_id_in_two_flows_keeps_two_pending_values() {
+        // Copied flows keep their block ids, so an address typed in one flow
+        // must not be replaced by one typed in the other.
+        let mut map = HashMap::new();
+        let mut other = update("https://b.example", true);
+        other.flow_id = FlowId::from_u128(1);
+        drain_live_updates(&mut map, vec![update("https://a.example", true), other]);
+        let past = instant::Instant::now() - Duration::from_millis(LIVE_TEXT_SETTLE_MS + 50);
+        for entry in map.values_mut() {
+            entry.last_input = past;
+            entry.last_sent = past;
+        }
+        let mut sent: Vec<String> = drain_live_updates(&mut map, vec![])
+            .into_iter()
+            .map(|u| match u.value {
+                PropertyValue::String(s) => s,
+                _ => String::new(),
+            })
+            .collect();
+        sent.sort();
+        assert_eq!(sent, ["https://a.example", "https://b.example"]);
+    }
+
+    /// The panel offers each option only while its condition holds, and
+    /// hides a property whose condition is false.
+    #[test]
+    fn options_and_properties_follow_their_visible_when() {
+        use strom_types::block::{PropertyCondition, PropertyType};
+        let h264_only = Some(PropertyCondition::one_of_strings("codec", &["h264"]));
+        let profile_values = vec![
+            EnumValue {
+                value: "auto".to_string(),
+                ..Default::default()
+            },
+            EnumValue {
+                value: "high".to_string(),
+                visible_when: h264_only.clone(),
+                ..Default::default()
+            },
+        ];
+        let exposed = vec![
+            ExposedProperty {
+                name: "codec".to_string(),
+                default_value: Some(PropertyValue::String("h264".to_string())),
+                ..Default::default()
+            },
+            ExposedProperty {
+                name: "level".to_string(),
+                property_type: PropertyType::String,
+                visible_when: h264_only,
+                ..Default::default()
+            },
+        ];
+        let offered = |props: &HashMap<String, PropertyValue>| -> Vec<String> {
+            offered_enum_values(&profile_values, props, &exposed)
+                .iter()
+                .map(|v| v.value.clone())
+                .collect()
+        };
+        let h265 = HashMap::from([(
+            "codec".to_string(),
+            PropertyValue::String("h265".to_string()),
+        )]);
+        // Default codec (h264): both offered, level shown.
+        assert_eq!(offered(&HashMap::new()), ["auto", "high"]);
+        assert!(exposed[1].is_visible(&HashMap::new(), &exposed));
+        // h265: high is not offered, level is hidden.
+        assert_eq!(offered(&h265), ["auto"]);
+        assert!(!exposed[1].is_visible(&h265, &exposed));
+    }
+
+    #[test]
+    fn a_slider_still_goes_out_on_the_first_change() {
+        let mut map = HashMap::new();
+        assert_eq!(
+            drain_live_updates(&mut map, vec![update("x", false)]).len(),
+            1
+        );
+    }
+
+    fn media_player(props: &[(&str, PropertyValue)]) -> BlockInstance {
+        BlockInstance {
+            id: "mp".to_string(),
+            block_definition_id: "builtin.media_player".to_string(),
+            name: None,
+            properties: props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            position: strom_types::block::Position { x: 0.0, y: 0.0 },
+            runtime_data: None,
+            computed_external_pads: None,
+        }
+    }
+
+    fn string(s: &str) -> PropertyValue {
+        PropertyValue::String(s.to_string())
+    }
+
+    #[test]
+    fn only_a_timeline_player_is_a_timeline_player() {
+        assert!(is_timeline_player(&media_player(&[(
+            "mode",
+            string("timeline")
+        )])));
+        assert!(!is_timeline_player(&media_player(&[])));
+        assert!(!is_timeline_player(&media_player(&[(
+            "mode",
+            string("playlist")
+        )])));
+        assert!(!is_timeline_player(&media_player(&[(
+            "mode",
+            string("stinger")
+        )])));
+        // An unknown mode fails the build; the playlist controls stay.
+        assert!(!is_timeline_player(&media_player(&[(
+            "mode",
+            string("scrub")
+        )])));
+    }
+
+    #[test]
+    fn a_legacy_replay_player_is_a_timeline_player() {
+        // Not yet migrated (the flow has not been saved since): a non-empty
+        // replay_group selected the timeline mode.
+        assert!(is_timeline_player(&media_player(&[(
+            "replay_group",
+            string("cam")
+        )])));
+        assert!(!is_timeline_player(&media_player(&[(
+            "replay_group",
+            string("")
+        )])));
+        assert!(!is_timeline_player(&media_player(&[(
+            "stinger_mode",
+            PropertyValue::Bool(true)
+        )])));
+        // `mode` wins over the legacy properties.
+        assert!(!is_timeline_player(&media_player(&[
+            ("mode", string("playlist")),
+            ("replay_group", string("cam")),
+        ])));
     }
 }

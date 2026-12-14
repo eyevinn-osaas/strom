@@ -9,6 +9,49 @@ use super::APP_SETTINGS_KEY;
 use super::*;
 
 impl StromApp {
+    /// Debounce live property writes and send whatever is due.
+    ///
+    /// Called by every control that writes live, and once a frame with nothing
+    /// new: a value still settling - a URL being typed - has to go out once the
+    /// typing stops, even if the control that produced it is no longer drawn
+    /// because its block was deselected.
+    pub(super) fn send_live_updates(
+        &mut self,
+        ctx: &egui::Context,
+        incoming: Vec<crate::properties::LivePropertyUpdate>,
+    ) {
+        let updates =
+            crate::properties::drain_live_updates(&mut self.live_property_debounce, incoming);
+        // Anything still pending is flushed on a later frame, so make sure
+        // there is one once the interval has passed.
+        if self
+            .live_property_debounce
+            .values()
+            .any(|v| v.pending.is_some())
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(
+                crate::properties::LIVE_PROPERTY_DEBOUNCE_MS,
+            ));
+        }
+        for update in updates {
+            let api = self.api.clone();
+            spawn_task(async move {
+                if let Err(e) = api
+                    .update_block_property(
+                        &update.flow_id,
+                        &update.block_id,
+                        &update.property_name,
+                        update.value,
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!("Live property update failed: {}", e);
+                }
+            });
+        }
+    }
+
     /// Spawn an async seek API call on the appropriate runtime.
     fn spawn_seek(
         api: crate::api::ApiClient,
@@ -64,6 +107,16 @@ impl eframe::App for StromApp {
 
         // Apply deferred graph selection (avoids egui two-pass ID instability)
         self.graph.apply_pending_selection();
+
+        // Flush live property writes whose debounce has run out, whether or
+        // not the control that made them is on screen this frame.
+        if self
+            .live_property_debounce
+            .values()
+            .any(|v| v.pending.is_some())
+        {
+            self.send_live_updates(ui.ctx(), Vec::new());
+        }
 
         // Handle pending flow selection (deferred from previous frame to avoid accesskit panic)
         // This MUST happen before any UI is drawn to prevent "Focused ID not in node list" errors
@@ -585,6 +638,51 @@ impl eframe::App for StromApp {
                                 },
                             );
                         }
+                        StromEvent::AudioProcessorData {
+                            flow_id,
+                            element_id,
+                            input_momentary,
+                            input_short_term,
+                            output_momentary,
+                            output_short_term,
+                            output_integrated,
+                            input_true_peak,
+                            output_true_peak,
+                            agc_gain,
+                            band_gain_reduction,
+                            limiter_gain_reduction,
+                            spike_events,
+                            band_expander_gain_reduction,
+                            bass_clip_gain_reduction,
+                            clip_depth,
+                            loudness_deficit,
+                            budget_excess,
+                            governor_state,
+                        } => {
+                            self.audioprocessor_data.update(
+                                flow_id,
+                                element_id,
+                                crate::audioprocessor::AudioProcessorData {
+                                    input_momentary,
+                                    input_short_term,
+                                    output_momentary,
+                                    output_short_term,
+                                    output_integrated,
+                                    input_true_peak,
+                                    output_true_peak,
+                                    agc_gain,
+                                    band_gain_reduction,
+                                    limiter_gain_reduction,
+                                    spike_events,
+                                    band_expander_gain_reduction,
+                                    bass_clip_gain_reduction,
+                                    clip_depth,
+                                    loudness_deficit,
+                                    budget_excess,
+                                    governor_state,
+                                },
+                            );
+                        }
                         StromEvent::LatencyData {
                             flow_id,
                             element_id,
@@ -853,6 +951,15 @@ impl eframe::App for StromApp {
                         StromEvent::BufferAgeProbeDeactivated { probe_id, .. } => {
                             self.buffer_age_data.probe_deactivated(&probe_id);
                         }
+                        StromEvent::MediaDownloadProgress(job) => {
+                            if self.media_page.apply_download(job) {
+                                self.media_page.refresh(
+                                    &self.api,
+                                    ui.ctx(),
+                                    &self.channels.sender(),
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -973,6 +1080,9 @@ impl eframe::App for StromApp {
                     tracing::info!("Refresh requested due to flow fetch failure");
                     self.needs_refresh = true;
                 }
+                AppMessage::Capabilities(update) => {
+                    self.capabilities.apply(update);
+                }
                 AppMessage::SystemInfoLoaded(system_info) => {
                     tracing::info!(
                         "System info loaded: v{} ({}) build_id={}",
@@ -1041,7 +1151,6 @@ impl eframe::App for StromApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.flows.clear();
-                        self.ws_client = None;
                         self.connection_state = ConnectionState::Disconnected;
                         self.check_auth_status(ui.ctx().clone());
                     }
@@ -1064,7 +1173,6 @@ impl eframe::App for StromApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.flows.clear();
-                        self.ws_client = None;
                         self.connection_state = ConnectionState::Disconnected;
                         self.check_auth_status(ui.ctx().clone());
                     }
@@ -1107,6 +1215,19 @@ impl eframe::App for StromApp {
                     );
                     // Store the flow ID to navigate to after the next refresh
                     self.pending_flow_navigation = Some(flow_id);
+                }
+                AppMessage::MixerPropertiesLoaded {
+                    flow_id,
+                    block_id,
+                    properties,
+                } => {
+                    if let Some(editor) = self
+                        .mixer_editor
+                        .as_mut()
+                        .filter(|e| e.flow_id() == flow_id && e.block_id() == block_id)
+                    {
+                        editor.load_from_properties(&properties);
+                    }
                 }
                 AppMessage::LatencyLoaded { flow_id, latency } => {
                     tracing::debug!(
@@ -1176,10 +1297,20 @@ impl eframe::App for StromApp {
                             self.video_devices = devices;
                             self.video_devices_loading = false;
                         }
-                        strom_types::discovery::DeviceCategory::AudioSource => {
-                            tracing::info!("Audio devices loaded: {} device(s)", devices.len());
-                            self.audio_devices = devices;
-                            self.audio_devices_loading = false;
+                        strom_types::discovery::DeviceCategory::AudioSource
+                        | strom_types::discovery::DeviceCategory::AudioSink => {
+                            tracing::info!(
+                                "Audio {:?} devices loaded: {} device(s)",
+                                category,
+                                devices.len()
+                            );
+                            // One list holds both; replace this category's.
+                            self.audio_devices.retain(|d| d.category != category);
+                            self.audio_devices.extend(devices);
+                            // Outputs arrive last and end the audio fetch.
+                            if category == strom_types::discovery::DeviceCategory::AudioSink {
+                                self.audio_devices_loading = false;
+                            }
                         }
                         _ => {}
                     }
@@ -1288,6 +1419,25 @@ impl eframe::App for StromApp {
                     self.media_page
                         .refresh(&self.api, ui.ctx(), &self.channels.sender());
                 }
+                AppMessage::MediaDownloadStarted(job) => {
+                    self.media_page.download_started(job);
+                }
+                AppMessage::MediaDownloadFailed(message) => {
+                    self.media_page.download_failed(message);
+                }
+                AppMessage::MediaDownloadsLoaded { jobs, asked_for } => {
+                    if self.media_page.downloads_loaded(jobs, &asked_for) {
+                        self.media_page
+                            .refresh(&self.api, ui.ctx(), &self.channels.sender());
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                AppMessage::MediaUpload(update) => {
+                    if self.media_page.apply_upload(update) {
+                        self.media_page
+                            .refresh(&self.api, ui.ctx(), &self.channels.sender());
+                    }
+                }
             }
         }
 
@@ -1390,6 +1540,7 @@ impl eframe::App for StromApp {
             // Poll thumbnail blocks in running flows
             self.poll_block_thumbnails(ui.ctx());
             self.check_block_thumbnails(ui.ctx());
+            self.check_devtools_links(ui.ctx());
         }
 
         // Periodically fetch system clock state while the Clocks page is visible.
@@ -1452,6 +1603,42 @@ impl eframe::App for StromApp {
                 editor.load_from_properties(&properties);
                 self.mixer_editor = Some(editor);
 
+                // The cached flow misses live changes: the backend stores them
+                // without telling clients. Fetch the stored flow and the running
+                // pipeline's values (solo state is never stored) and reload.
+                let api = self.api.clone();
+                let tx = self.channels.sender();
+                let ctx = ui.ctx().clone();
+                let mixer_block_id = block_id.clone();
+                spawn_task(async move {
+                    let flow = match api.get_flow(flow_id).await {
+                        Ok(flow) => flow,
+                        Err(e) => {
+                            tracing::warn!("Failed to fetch flow for mixer editor: {}", e);
+                            return;
+                        }
+                    };
+                    let Some(mut properties) = flow
+                        .blocks
+                        .iter()
+                        .find(|b| b.id == mixer_block_id)
+                        .map(|b| b.properties.clone())
+                    else {
+                        return;
+                    };
+                    match api.get_block_properties(&flow_id, &mixer_block_id).await {
+                        Ok(live) => properties.extend(live),
+                        Err(e) => tracing::warn!("Failed to fetch live mixer values: {}", e),
+                    }
+                    let _ = tx.send(AppMessage::FlowFetched(Box::new(flow)));
+                    let _ = tx.send(AppMessage::MixerPropertiesLoaded {
+                        flow_id,
+                        block_id: mixer_block_id,
+                        properties,
+                    });
+                    ctx.request_repaint();
+                });
+
                 // Enter Live Audio mode
                 self.app_mode = AppMode::Live { flow_id, block_id };
                 tracing::info!("Entered Live Audio mode for mixer");
@@ -1469,6 +1656,20 @@ impl eframe::App for StromApp {
         if let Some(block_id) = get_local_storage("open_ndi_picker") {
             remove_local_storage("open_ndi_picker");
             self.show_ndi_picker_for_block = Some(block_id);
+        }
+
+        // Check for remote control open signal (double-click on HTML Input)
+        if let Some(block_id) = get_local_storage("open_html_devtools") {
+            remove_local_storage("open_html_devtools");
+
+            if let Some(flow_id) = self.current_flow().map(|f| f.id) {
+                self.request_devtools_link(
+                    ui.ctx(),
+                    flow_id,
+                    block_id,
+                    crate::app::devtools_links::LinkPurpose::Open,
+                );
+            }
         }
 
         // Check for WHEP player open signal (double-click on WHEP Output)
@@ -1682,6 +1883,32 @@ impl eframe::App for StromApp {
                 }
             }
 
+            if let Some((index, unsaved)) = editor.take_goto() {
+                let flow_id = editor.flow_id;
+                let block_id = editor.block_id.clone();
+                let api = self.api.clone();
+                let task = async move {
+                    if let Some(playlist) = unsaved {
+                        if let Err(e) = api.set_player_playlist(flow_id, &block_id, playlist).await
+                        {
+                            tracing::error!("Failed to set playlist: {}", e);
+                            return;
+                        }
+                    }
+                    if let Err(e) = api.goto_player(flow_id, &block_id, index).await {
+                        tracing::error!("Failed to play playlist entry {}: {}", index + 1, e);
+                    }
+                };
+
+                #[cfg(target_arch = "wasm32")]
+                wasm_bindgen_futures::spawn_local(task);
+
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(task);
+                }
+            }
+
             if !editor.open {
                 self.playlist_editor = None;
             }
@@ -1708,12 +1935,14 @@ impl eframe::App for StromApp {
         }
 
         // Show routing matrix editor if open
-        let mut routing_save_pending: Option<(strom_types::FlowId, String, String)> = None;
+        let mut routing_save_pending: Option<(
+            strom_types::FlowId,
+            String,
+            crate::audiorouter::RoutingUpdate,
+        )> = None;
         if let Some(ref mut editor) = self.routing_matrix_editor {
-            if let Some(routing_json) = editor.show(ui.ctx()) {
-                // Mark that we need to save
-                routing_save_pending =
-                    Some((editor.flow_id, editor.block_id.clone(), routing_json));
+            if let Some(update) = editor.show(ui.ctx()) {
+                routing_save_pending = Some((editor.flow_id, editor.block_id.clone(), update));
             }
 
             if !editor.open {
@@ -1722,7 +1951,12 @@ impl eframe::App for StromApp {
         }
 
         // Process routing save outside the borrow
-        if let Some((flow_id, block_id, routing_json)) = routing_save_pending {
+        if let Some((flow_id, block_id, update)) = routing_save_pending {
+            let crate::audiorouter::RoutingUpdate {
+                json: routing_json,
+                persist,
+                live,
+            } = update;
             tracing::debug!(
                 "Processing routing save for block {} in flow {}",
                 block_id,
@@ -1745,13 +1979,46 @@ impl eframe::App for StromApp {
                 if let Some(block) = flow.blocks.iter_mut().find(|b| b.id == block_id) {
                     block.properties.insert(
                         "routing_matrix".to_string(),
-                        strom_types::PropertyValue::String(routing_json),
+                        strom_types::PropertyValue::String(routing_json.clone()),
                     );
                 }
             }
 
-            // Save the flow
-            self.save_current_flow(ui.ctx());
+            // Apply it to the running pipeline as well. Saving the flow only
+            // persists it — `POST /api/flows/{id}` applies pad properties live
+            // but never block properties, so without this the new routing would
+            // not take effect until the flow was restarted (which tears down
+            // WHEP sessions and resets meters). `routing_matrix` is declared
+            // live, so the block-property endpoint fades every crosspoint that
+            // changed instead.
+            //
+            // Debounce through the same filter the property inspector's live
+            // controls use, so dragging a crosspoint gain does not put one
+            // request per frame on the wire. The filter also flushes the final
+            // value, so the gain you let go of is the gain that lands.
+            // Only for a block whose routing_matrix is declared live.
+            // `builtin.audiorouter`'s routing is topology, so the backend would
+            // reject the write and the round-trip would be wasted.
+            self.send_live_updates(
+                ui.ctx(),
+                if live {
+                    vec![crate::properties::LivePropertyUpdate {
+                        flow_id,
+                        block_id: block_id.clone(),
+                        property_name: "routing_matrix".to_string(),
+                        value: strom_types::PropertyValue::String(routing_json.clone()),
+                        settle: false,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            );
+
+            // Save mode also writes the flow to storage. Live mode does not:
+            // the block-property endpoint persists the value itself.
+            if persist {
+                self.save_current_flow(ui.ctx());
+            }
         }
 
         // Check for player action signals (from compact UI controls)
@@ -1773,12 +2040,19 @@ impl eframe::App for StromApp {
 
                     match action {
                         "play" | "pause" | "stop" | "next" | "previous" => {
-                            let action_str = action.to_string();
+                            use strom_types::mediaplayer::PlayerAction;
+                            let player_action = match action {
+                                "play" => PlayerAction::Play,
+                                "pause" => PlayerAction::Pause,
+                                "stop" => PlayerAction::Stop,
+                                "next" => PlayerAction::Next,
+                                _ => PlayerAction::Previous,
+                            };
                             #[cfg(target_arch = "wasm32")]
                             {
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Err(e) =
-                                        api.control_player(flow_id, &block_id, &action_str).await
+                                        api.control_player(flow_id, &block_id, player_action).await
                                     {
                                         tracing::error!("Failed to control player: {}", e);
                                     }
@@ -1791,7 +2065,7 @@ impl eframe::App for StromApp {
                                 if let Ok(handle) = rt {
                                     handle.spawn(async move {
                                         if let Err(e) = api
-                                            .control_player(flow_id, &block_id, &action_str)
+                                            .control_player(flow_id, &block_id, player_action)
                                             .await
                                         {
                                             tracing::error!("Failed to control player: {}", e);
@@ -1966,18 +2240,25 @@ impl eframe::App for StromApp {
                         }
                     }
                     AppPage::Links => {
-                        CentralPanel::default().show_inside(ui, |ui| {
-                            let ctx = ui.ctx().clone();
-                            let server_hostname =
-                                self.system_info.as_ref().map(|s| s.hostname.as_str());
-                            self.links_page.render(
-                                ui,
-                                &self.api,
-                                &ctx,
-                                &self.flows,
-                                server_hostname,
-                            );
-                        });
+                        let refresh = CentralPanel::default()
+                            .show_inside(ui, |ui| {
+                                let ctx = ui.ctx().clone();
+                                let server_hostname =
+                                    self.system_info.as_ref().map(|s| s.hostname.as_str());
+                                self.links_page.render(
+                                    ui,
+                                    &self.api,
+                                    &ctx,
+                                    &self.flows,
+                                    server_hostname,
+                                    &self.capabilities,
+                                )
+                            })
+                            .inner;
+                        // The relays come with the capabilities.
+                        if refresh {
+                            self.load_capabilities(ui.ctx().clone());
+                        }
                     }
                 }
 

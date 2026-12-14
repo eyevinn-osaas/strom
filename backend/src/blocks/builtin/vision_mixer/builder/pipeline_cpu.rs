@@ -9,7 +9,8 @@ use tracing::info;
 use super::super::{elements, layout};
 use super::{audio_meter, pad_layout, setup_overlay_renderer, PipelineParams};
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult};
-use crate::gpu;
+use crate::gst::download_front;
+use crate::gst::video_adapt::VIDEO_CONVERT_FACTORY;
 
 pub(super) fn build_cpu_pipeline(
     p: &PipelineParams,
@@ -17,6 +18,10 @@ pub(super) fn build_cpu_pipeline(
 ) -> Result<BlockBuildResult, BlockBuildError> {
     let mut elems: Vec<(String, gst::Element)> = Vec::new();
     let mut links: Vec<(ElementPadRef, ElementPadRef)> = Vec::new();
+
+    // The software compositor takes system memory only, so every converter
+    // here is plain `videoconvert`, never `autovideoconvert`. GPU memory on an input is downloaded by that input's front (see
+    // `input_front`), decided from its caps.
 
     let dist_comp = elements::make_dist_compositor(p.backend, p.latency_ms, p.min_upstream_ms)?;
     let mv_comp = elements::make_mv_compositor(p.backend, p.latency_ms, p.min_upstream_ms)?;
@@ -65,10 +70,55 @@ pub(super) fn build_cpu_pipeline(
     elems.push((tee_pgm_id.clone(), tee_pgm));
     elems.push((q_dist_out_id.clone(), queue_dist_out));
 
-    links.push((
-        ElementPadRef::pad(&mixer_id, "src"),
-        ElementPadRef::pad(&cf_dist_id, "sink"),
-    ));
+    // Keyed pads on the dist compositor: DSK graphics, and the border
+    // underlays that carry #RRGGBBAA colors. When they are present and
+    // output_format cannot hold alpha, blend in the alpha-carrying
+    // counterpart and convert to output_format after the mixer — pinning
+    // output_format on the mixer itself would flatten the key.
+    let dist_keyed = p.num_dsk_inputs > 0 || p.num_pips > 0 || p.enable_stinger;
+    let dist_blend_format = if dist_keyed {
+        p.alpha_blend_format()
+    } else {
+        None
+    };
+    if let Some(blend_fmt) = dist_blend_format {
+        let cf_blend_id = p.id("capsfilter_dist_blend");
+        let capsfilter_blend = gst::ElementFactory::make("capsfilter")
+            .name(&cf_blend_id)
+            .property("caps", p.pgm_blend_caps(blend_fmt))
+            .build()
+            .map_err(|e| {
+                BlockBuildError::ElementCreation(format!("capsfilter_dist_blend: {}", e))
+            })?;
+        let vc_dist_out_id = p.id("videoconvert_dist_out");
+        let videoconvert_dist_out = elements::make_element(VIDEO_CONVERT_FACTORY, &vc_dist_out_id)?;
+        elems.push((cf_blend_id.clone(), capsfilter_blend));
+        elems.push((vc_dist_out_id.clone(), videoconvert_dist_out));
+        info!(
+            "Vision mixer {}: blending in {} for keyed pads, converting to {} on output",
+            p.instance_id,
+            blend_fmt,
+            p.output_format.as_deref().unwrap_or("auto")
+        );
+
+        links.push((
+            ElementPadRef::pad(&mixer_id, "src"),
+            ElementPadRef::pad(&cf_blend_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&cf_blend_id, "src"),
+            ElementPadRef::pad(&vc_dist_out_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&vc_dist_out_id, "src"),
+            ElementPadRef::pad(&cf_dist_id, "sink"),
+        ));
+    } else {
+        links.push((
+            ElementPadRef::pad(&mixer_id, "src"),
+            ElementPadRef::pad(&cf_dist_id, "sink"),
+        ));
+    }
     links.push((
         ElementPadRef::pad(&cf_dist_id, "src"),
         ElementPadRef::pad(&tee_pgm_id, "sink"),
@@ -88,6 +138,7 @@ pub(super) fn build_cpu_pipeline(
     queue_pgm_mv.set_property_from_str("leaky", "upstream");
     queue_pgm_mv.set_property("max-size-buffers", 1u32);
     elements::suppress_latency_query(&queue_pgm_mv);
+    elements::answer_allocation_query(&queue_pgm_mv, p.backend);
     let cf_pgm_mv_id = p.id("capsfilter_pgm_mv");
     let capsfilter_pgm_mv = gst::ElementFactory::make("capsfilter")
         .name(&cf_pgm_mv_id)
@@ -98,47 +149,59 @@ pub(super) fn build_cpu_pipeline(
     elems.push((cf_pgm_mv_id.clone(), capsfilter_pgm_mv));
 
     // DSK input element chains (links to mixer added later after video inputs)
-    let vc_factory = gpu::video_convert_mode().element_name();
     for i in 0..p.num_dsk_inputs {
         let q_id = p.id(&format!("queue_dsk_{}", i));
         let vc_id_dsk = p.id(&format!("videoconvert_dsk_{}", i));
 
         let queue = elements::make_queue(&q_id)?;
-        // Uses autovideoconvert on hosts with working CUDA-GL interop, plain
-        // videoconvert elsewhere — same pattern as videoenc/videoformat. Needed
-        // so that upstream GPU-memory sources (e.g. nvh264dec from efpsrt_input)
-        // negotiate correctly against the CPU compositor backend.
-        let videoconvert = elements::make_element(vc_factory, &vc_id_dsk)?;
+        let front = input_front(p, &format!("dsk_in_{}", i), &vc_id_dsk)?;
+        let front_id = front.front_id.clone();
+        let front_link = front.link();
 
         elems.push((q_id.clone(), queue));
-        elems.push((vc_id_dsk.clone(), videoconvert));
+        elems.push((front_id.clone(), front.front));
+        elems.push((vc_id_dsk.clone(), front.convert));
 
         links.push((
             ElementPadRef::pad(&q_id, "src"),
-            ElementPadRef::pad(&vc_id_dsk, "sink"),
+            ElementPadRef::pad(&front_id, "sink"),
         ));
+        links.push(front_link);
 
-        // When output_format is specified, force DSK inputs to match — same as video inputs.
-        if let Some(ref fmt) = p.output_format {
-            let cf_dsk_id = p.id(&format!("capsfilter_dsk_{}", i));
-            let capsfilter_dsk = gst::ElementFactory::make("capsfilter")
-                .name(&cf_dsk_id)
-                .property(
-                    "caps",
-                    gst::Caps::builder("video/x-raw")
-                        .field("format", fmt.as_str())
-                        .build(),
-                )
-                .build()
-                .map_err(|e| {
-                    BlockBuildError::ElementCreation(format!("capsfilter_dsk_{}: {}", i, e))
-                })?;
-            elems.push((cf_dsk_id.clone(), capsfilter_dsk));
-            links.push((
-                ElementPadRef::pad(&vc_id_dsk, "src"),
-                ElementPadRef::pad(&cf_dsk_id, "sink"),
-            ));
-        }
+        // No output_format capsfilter here. A DSK is a keyer: forcing an
+        // alpha-less format (I420/NV12) ahead of the compositor silently
+        // flattens the graphic's per-pixel alpha and paints its RGB opaquely
+        // over the program. Video inputs need the pin because their tee feeds
+        // two independently negotiating compositors; a DSK links straight to
+        // one compositor pad, so its convert pad handles the conversion.
+    }
+
+    // --- Stinger input: graphic only. The software mixer has no blend
+    // functions to composite a matte with, so matte stingers play as classic
+    // here. videocrop picks the graphic out of a side-by-side or stacked clip.
+    if p.enable_stinger {
+        let q_id = p.id("queue_stinger");
+        let vc_id = p.id("videoconvert_stinger");
+        let crop_id = p.id("videocrop_stinger");
+        let front = input_front(p, strom_types::stinger::STINGER_INPUT_PAD, &vc_id)?;
+        let front_id = front.front_id.clone();
+        let front_link = front.link();
+        elems.push((q_id.clone(), elements::make_queue(&q_id)?));
+        elems.push((front_id.clone(), front.front));
+        elems.push((vc_id.clone(), front.convert));
+        elems.push((
+            crop_id.clone(),
+            elements::make_element("videocrop", &crop_id)?,
+        ));
+        links.push((
+            ElementPadRef::pad(&q_id, "src"),
+            ElementPadRef::pad(&front_id, "sink"),
+        ));
+        links.push(front_link);
+        links.push((
+            ElementPadRef::pad(&vc_id, "src"),
+            ElementPadRef::pad(&crop_id, "sink"),
+        ));
     }
 
     // --- Multiview output chain (no gldownload needed for CPU) ---
@@ -159,10 +222,39 @@ pub(super) fn build_cpu_pipeline(
     elems.push((tee_mv_id.clone(), tee_mv));
     elems.push((q_mv_out_id.clone(), queue_mv_out));
 
-    links.push((
-        ElementPadRef::pad(&mv_comp_id, "src"),
-        ElementPadRef::pad(&cf_mv_id, "sink"),
-    ));
+    // The multiview overlay (labels, VU meters, tallies) is an RGBA pad on
+    // mv_comp, so the multiview always has a keyed pad — same treatment as the
+    // dist compositor above.
+    if let Some(blend_fmt) = p.alpha_blend_format() {
+        let cf_blend_id = p.id("capsfilter_mv_blend");
+        let capsfilter_blend = gst::ElementFactory::make("capsfilter")
+            .name(&cf_blend_id)
+            .property("caps", p.mv_blend_caps(blend_fmt))
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_mv_blend: {}", e)))?;
+        let vc_mv_out_id = p.id("videoconvert_mv_out");
+        let videoconvert_mv_out = elements::make_element(VIDEO_CONVERT_FACTORY, &vc_mv_out_id)?;
+        elems.push((cf_blend_id.clone(), capsfilter_blend));
+        elems.push((vc_mv_out_id.clone(), videoconvert_mv_out));
+
+        links.push((
+            ElementPadRef::pad(&mv_comp_id, "src"),
+            ElementPadRef::pad(&cf_blend_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&cf_blend_id, "src"),
+            ElementPadRef::pad(&vc_mv_out_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&vc_mv_out_id, "src"),
+            ElementPadRef::pad(&cf_mv_id, "sink"),
+        ));
+    } else {
+        links.push((
+            ElementPadRef::pad(&mv_comp_id, "src"),
+            ElementPadRef::pad(&cf_mv_id, "sink"),
+        ));
+    }
     links.push((
         ElementPadRef::pad(&cf_mv_id, "src"),
         ElementPadRef::pad(&tee_mv_id, "sink"),
@@ -186,7 +278,9 @@ pub(super) fn build_cpu_pipeline(
         .format(gst::Format::Time)
         .is_live(false)
         .automatic_eos(false)
-        .do_timestamp(true)
+        // The renderer stamps every buffer itself, for the mixer's next
+        // output frame (see `OverlayRenderer::next_output_time`).
+        .do_timestamp(false)
         .max_buffers(2)
         .leaky_type(gst_app::AppLeakyType::Upstream)
         .build();
@@ -194,60 +288,34 @@ pub(super) fn build_cpu_pipeline(
     let q_overlay_id = p.id("queue_overlay");
     let queue_overlay = elements::make_queue(&q_overlay_id)?;
     let vc_overlay_id = p.id("videoconvert_overlay");
-    let videoconvert_overlay = elements::make_element(vc_factory, &vc_overlay_id)?;
+    let videoconvert_overlay = elements::make_element(VIDEO_CONVERT_FACTORY, &vc_overlay_id)?;
 
     elems.push((appsrc_overlay_id.clone(), appsrc_overlay.clone().upcast()));
     elems.push((q_overlay_id.clone(), queue_overlay));
     elems.push((vc_overlay_id.clone(), videoconvert_overlay));
 
-    // Optional capsfilter to match compositor output format
-    let overlay_last_id = if let Some(ref fmt) = p.output_format {
-        let cf_overlay_id = p.id("capsfilter_overlay");
-        let capsfilter_overlay = gst::ElementFactory::make("capsfilter")
-            .name(&cf_overlay_id)
-            .property(
-                "caps",
-                gst::Caps::builder("video/x-raw")
-                    .field("format", fmt.as_str())
-                    .build(),
-            )
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_overlay: {}", e)))?;
-        elems.push((cf_overlay_id.clone(), capsfilter_overlay));
-
-        links.push((
-            ElementPadRef::pad(&appsrc_overlay_id, "src"),
-            ElementPadRef::pad(&q_overlay_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&q_overlay_id, "src"),
-            ElementPadRef::pad(&vc_overlay_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&vc_overlay_id, "src"),
-            ElementPadRef::pad(&cf_overlay_id, "sink"),
-        ));
-        cf_overlay_id
-    } else {
-        links.push((
-            ElementPadRef::pad(&appsrc_overlay_id, "src"),
-            ElementPadRef::pad(&q_overlay_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&q_overlay_id, "src"),
-            ElementPadRef::pad(&vc_overlay_id, "sink"),
-        ));
-        vc_overlay_id.clone()
-    };
+    // No output_format capsfilter here either: the overlay is RGBA with
+    // per-pixel alpha, and pinning it to an alpha-less format would composite
+    // its transparent areas opaquely over the multiview.
+    links.push((
+        ElementPadRef::pad(&appsrc_overlay_id, "src"),
+        ElementPadRef::pad(&q_overlay_id, "sink"),
+    ));
+    links.push((
+        ElementPadRef::pad(&q_overlay_id, "src"),
+        ElementPadRef::pad(&vc_overlay_id, "sink"),
+    ));
+    let overlay_last_id = vc_overlay_id;
     // Link to mv_comp is added AFTER all other mv_comp links (pad ordering matters)
 
     // --- Border underlay sources ---
     // Zone borders render as solid-color compositor pads directly beneath
     // their content pads (see `gst::underlay`). One tiny videotestsrc per
-    // (region, input); the border color is set at runtime via
-    // `foreground-color`. Non-live → contributes no latency. Only built when
-    // PiPs are configured — zones (and thus borders) cannot exist without
-    // them.
+    // (region, input) pushes one frame, which the mixer pad holds while the
+    // border is configured or visible. The border color is set at runtime
+    // via `foreground-color` and a restart (`set_underlay_color`). Non-live,
+    // so it adds no latency. Only built when PiPs are configured: zones (and
+    // thus borders) cannot exist without them.
     if p.num_pips > 0 {
         let underlay_chains: Vec<String> = (0..p.num_inputs)
             .map(|i| format!("underlay_dist_{}", i))
@@ -260,9 +328,9 @@ pub(super) fn build_cpu_pipeline(
             .collect();
         // Always RGBA — the compositor's convert pads handle per-pad format
         // conversion, and an alpha-less forced output_format (I420/NV12)
-        // would silently drop the alpha of #RRGGBBAA border colors. Low
-        // framerate: the color only changes on border edits and the
-        // compositor keeps compositing the latest buffer between pushes.
+        // would silently drop the alpha of #RRGGBBAA border colors. Each
+        // source pushes a single frame; the compositor pad repeats it
+        // (`repeat-after-eos`) while the border is configured or visible.
         let underlay_caps: gst::Caps =
             "video/x-raw,format=RGBA,width=16,height=16,framerate=5/1,pixel-aspect-ratio=1/1"
                 .parse()
@@ -270,12 +338,8 @@ pub(super) fn build_cpu_pipeline(
         for name in &underlay_chains {
             let src_id = p.id(&format!("{}_src", name));
             let cf_id = p.id(&format!("{}_caps", name));
-            let src = gst::ElementFactory::make("videotestsrc")
-                .name(&src_id)
-                .property("is-live", false)
-                .build()
+            let src = crate::gst::underlay::make_underlay_src(&src_id)
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", src_id, e)))?;
-            src.set_property_from_str("pattern", "solid-color");
             let cf = gst::ElementFactory::make("capsfilter")
                 .name(&cf_id)
                 .property("caps", &underlay_caps)
@@ -298,55 +362,51 @@ pub(super) fn build_cpu_pipeline(
         let tee_id = p.id(&format!("tee_{}", i));
 
         let queue = elements::make_queue(&q_id)?;
-        let videoconvert = elements::make_element(vc_factory, &vc_in_id)?;
+        let front = input_front(p, &format!("video_in_{}", i), &vc_in_id)?;
+        let front_id = front.front_id.clone();
+        let front_link = front.link();
         let tee = elements::make_tee(&tee_id)?;
 
         elems.push((q_id.clone(), queue));
-        elems.push((vc_in_id.clone(), videoconvert));
+        elems.push((front_id.clone(), front.front));
+        elems.push((vc_in_id.clone(), front.convert));
 
         // Capsfilter after videoconvert forces all inputs to the same format before tee split.
         // Without this, the two compositors negotiate independently and tee can't satisfy both.
-        if let Some(ref fmt) = p.output_format {
-            let cf_in_id = p.id(&format!("capsfilter_in_{}", i));
-            let capsfilter_in = gst::ElementFactory::make("capsfilter")
-                .name(&cf_in_id)
-                .property(
-                    "caps",
-                    gst::Caps::builder("video/x-raw")
-                        .field("format", fmt.as_str())
-                        .build(),
-                )
-                .build()
-                .map_err(|e| {
-                    BlockBuildError::ElementCreation(format!("capsfilter_in_{}: {}", i, e))
-                })?;
-            elems.push((cf_in_id.clone(), capsfilter_in));
-            elems.push((tee_id.clone(), tee));
+        //
+        // With no output_format, the filter still limits the tee to formats
+        // videocrop takes: the dist and PVW branches run through it, the
+        // thumbnail branch does not. Left open, the input can settle on a
+        // format only the compositors accept (A444_16LE on GStreamer 1.26),
+        // and the videocrop branches then fail with not-negotiated.
+        let in_caps = match p.output_format {
+            Some(ref fmt) => gst::Caps::builder("video/x-raw")
+                .field("format", fmt.as_str())
+                .build(),
+            None => videocrop_sink_caps()?,
+        };
+        let cf_in_id = p.id(&format!("capsfilter_in_{}", i));
+        let capsfilter_in = gst::ElementFactory::make("capsfilter")
+            .name(&cf_in_id)
+            .property("caps", &in_caps)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_in_{}: {}", i, e)))?;
+        elems.push((cf_in_id.clone(), capsfilter_in));
+        elems.push((tee_id.clone(), tee));
 
-            links.push((
-                ElementPadRef::pad(&q_id, "src"),
-                ElementPadRef::pad(&vc_in_id, "sink"),
-            ));
-            links.push((
-                ElementPadRef::pad(&vc_in_id, "src"),
-                ElementPadRef::pad(&cf_in_id, "sink"),
-            ));
-            links.push((
-                ElementPadRef::pad(&cf_in_id, "src"),
-                ElementPadRef::pad(&tee_id, "sink"),
-            ));
-        } else {
-            elems.push((tee_id.clone(), tee));
-
-            links.push((
-                ElementPadRef::pad(&q_id, "src"),
-                ElementPadRef::pad(&vc_in_id, "sink"),
-            ));
-            links.push((
-                ElementPadRef::pad(&vc_in_id, "src"),
-                ElementPadRef::pad(&tee_id, "sink"),
-            ));
-        }
+        links.push((
+            ElementPadRef::pad(&q_id, "src"),
+            ElementPadRef::pad(&front_id, "sink"),
+        ));
+        links.push(front_link);
+        links.push((
+            ElementPadRef::pad(&vc_in_id, "src"),
+            ElementPadRef::pad(&cf_in_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&cf_in_id, "src"),
+            ElementPadRef::pad(&tee_id, "sink"),
+        ));
 
         // Queues after tee decouple input processing from compositor backpressure
         let q_dist_id = p.id(&format!("queue_to_dist_{}", i));
@@ -404,11 +464,7 @@ pub(super) fn build_cpu_pipeline(
         ));
     }
     for i in 0..p.num_dsk_inputs {
-        let last_dsk_elem = if p.output_format.is_some() {
-            p.id(&format!("capsfilter_dsk_{}", i))
-        } else {
-            p.id(&format!("videoconvert_dsk_{}", i))
-        };
+        let last_dsk_elem = p.id(&format!("videoconvert_dsk_{}", i));
         links.push((
             ElementPadRef::pad(&last_dsk_elem, "src"),
             ElementPadRef::pad(&mixer_id, format!("sink_{}", p.num_inputs + i)),
@@ -428,6 +484,14 @@ pub(super) fn build_cpu_pipeline(
                 ),
             ));
         }
+    }
+
+    // Stinger graphic pad — after the underlays.
+    if p.enable_stinger {
+        links.push((
+            ElementPadRef::pad(p.id("videocrop_stinger"), "src"),
+            ElementPadRef::pad(&mixer_id, format!("sink_{}", p.stinger_pad_base())),
+        ));
     }
 
     // Multiview compositor thumbnails: tee_i.src_1 → queue → mv_comp
@@ -546,14 +610,28 @@ pub(super) fn build_cpu_pipeline(
     // setup time (after linking, when the request pads exist).
     {
         let block_id = p.instance_id.to_string();
+        let flow_id = p.flow_id;
         let num_inputs = p.num_inputs;
         let num_pips = p.num_pips;
+        let underlay_state = std::sync::Arc::clone(&overlay_state);
+        let activity_state = std::sync::Arc::clone(&overlay_state);
         ctx.register_element_setup(Box::new(move |_flow_id, _events| {
             let (Some(mixer), Some(mv_comp)) = (dist_weak.upgrade(), mv_weak.upgrade()) else {
                 return;
             };
             super::super::geometry::install_caps_probes(
-                &block_id, &mixer, &mv_comp, num_inputs, num_pips,
+                flow_id, &block_id, &mixer, &mv_comp, num_inputs, num_pips,
+            );
+            // Border underlays hold a frame only while their border is
+            // configured or still visible.
+            if num_pips > 0 {
+                super::super::underlays::watch(&underlay_state, &mixer, &mv_comp);
+            }
+            super::super::activity::install_input_activity_probes(
+                &block_id,
+                &mixer,
+                &activity_state,
+                num_inputs,
             );
         }));
     }
@@ -573,4 +651,56 @@ pub(super) fn build_cpu_pipeline(
         bus_message_handler,
         pad_properties,
     })
+}
+
+/// The front of the input `pad`, an `identity`, and the `videoconvert`
+/// (`convert_id`) behind it. The software compositor takes system
+/// memory only, and what reaches an input is known only from its caps (a
+/// decoder `decodebin` picks, a GPU Vision Mixer upstream), so the front
+/// downloads GL, CUDA, D3D12 or D3D11 memory through `gst::download_front`,
+/// and fails the flow with an element error for memory nothing downloads.
+fn input_front(
+    p: &PipelineParams,
+    pad: &str,
+    convert_id: &str,
+) -> Result<download_front::ConvertFront, BlockBuildError> {
+    download_front::convert_front(
+        &p.id(&format!("{}_front", pad)),
+        convert_id,
+        &format!("Vision Mixer {} (software compositor)", pad),
+    )
+}
+
+/// System-memory caps `videocrop` can actually crop, read from its sink pad
+/// template so the list follows the installed GStreamer version.
+///
+/// The template also carries `video/x-raw(ANY)` with no format list, for crop
+/// meta on other memory types. That structure matches system memory too, so
+/// it is dropped here: `videocrop` accepts any format through it at caps query
+/// time and then refuses the ones it cannot crop in `set_info`.
+fn videocrop_sink_caps() -> Result<gst::Caps, BlockBuildError> {
+    let template = gst::ElementFactory::find("videocrop")
+        .ok_or_else(|| BlockBuildError::ElementCreation("videocrop not found".to_string()))?
+        .static_pad_templates()
+        .into_iter()
+        .find(|t| t.direction() == gst::PadDirection::Sink)
+        .ok_or_else(|| {
+            BlockBuildError::ElementCreation("videocrop has no sink template".to_string())
+        })?
+        .caps();
+    let mut caps = gst::Caps::new_empty();
+    {
+        let caps = caps.get_mut().expect("new caps are writable");
+        for (s, features) in template.iter_with_features() {
+            if !features.is_any() {
+                caps.append_structure_full(s.to_owned(), Some(features.to_owned()));
+            }
+        }
+    }
+    if caps.is_empty() {
+        return Err(BlockBuildError::ElementCreation(
+            "videocrop sink template lists no system-memory formats".to_string(),
+        ));
+    }
+    Ok(caps)
 }

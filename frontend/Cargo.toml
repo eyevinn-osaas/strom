@@ -20,7 +20,7 @@ egui_extras.workspace = true
 egui_plot.workspace = true
 
 # HTTP client - works on both WASM and native
-reqwest = { workspace = true, features = ["json", "multipart"] }
+reqwest = { workspace = true, features = ["json"] }
 
 # Serialization
 serde.workspace = true
@@ -56,14 +56,12 @@ gloo-timers = { version = "0.4", features = ["futures"] }
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
 tracing-wasm = "0.2"
-web-sys = { version = "0.3", features = ["Window", "EventSource", "MessageEvent", "Event", "Storage", "Document", "HtmlInputElement", "HtmlTextAreaElement", "FileList", "File", "FileReader", "HtmlElement", "CssStyleDeclaration", "Navigator", "Clipboard"] }
+web-sys = { version = "0.3", features = ["Window", "EventSource", "MessageEvent", "Event", "Storage", "Document", "HtmlInputElement", "HtmlTextAreaElement", "FileList", "File", "Blob", "FormData", "ProgressEvent", "XmlHttpRequest", "XmlHttpRequestUpload", "XmlHttpRequestEventTarget", "EventTarget", "HtmlElement", "CssStyleDeclaration", "Navigator", "Clipboard"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 
 # Native-specific dependencies
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# System hostname detection (for generating external URLs)
-hostname = "0.4"
 # Enable wgpu renderer for native (macOS Metal support) - not available for WASM.
 # accesskit/wayland/x11 were part of eframe's `default` set, which is disabled at
 # the workspace level to keep wgpu out of the WASM build; re-add them here.
@@ -74,3 +72,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# A bound socket that never listens, so a test can hold a port that refuses connections.
+socket2 = "0.6"

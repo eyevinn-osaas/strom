@@ -101,9 +101,10 @@ impl StromApp {
             flow_pending_copy: None,
             pending_flow_navigation: None,
             pending_flow_selection: None,
-            ws_client: None,
             connection_state: ConnectionState::Disconnected,
             channels,
+            pending_flow_properties: None,
+            properties_focus_name: false,
             editing_properties_flow_id: None,
             properties_name_buffer: String::new(),
             properties_description_buffer: String::new(),
@@ -119,6 +120,7 @@ impl StromApp {
             meter_data: MeterDataStore::new(),
             spectrum_data: SpectrumDataStore::new(),
             loudness_data: LoudnessDataStore::new(),
+            audioprocessor_data: crate::audioprocessor::AudioProcessorDataStore::new(),
             latency_data: LatencyDataStore::new(),
             mediaplayer_data: MediaPlayerDataStore::new(),
             seek_throttle: SeekThrottle::new(),
@@ -143,6 +145,8 @@ impl StromApp {
                 .unwrap_or_default(),
             needs_initial_settings_apply: true,
             system_info: None,
+            capabilities: crate::capabilities::CapabilitiesState::Loading,
+            capabilities_generation: Default::default(),
             auth_status: None,
             checking_auth: false,
             show_import_dialog: false,
@@ -202,6 +206,9 @@ impl StromApp {
             block_thumbnails: std::collections::HashMap::new(),
             block_thumbnail_fetch_times: std::collections::HashMap::new(),
             block_thumbnail_loading: std::collections::HashSet::new(),
+            devtools_link_pending: std::collections::HashSet::new(),
+            devtools_link_inbox: Default::default(),
+            devtools_link_warning: None,
             qr_inline: None,
             qr_cache: crate::qr::QrCache::new(),
             recorder_filenames: std::collections::HashMap::new(),
@@ -278,9 +285,10 @@ impl StromApp {
             flow_pending_copy: None,
             pending_flow_navigation: None,
             pending_flow_selection: None,
-            ws_client: None,
             connection_state: ConnectionState::Disconnected,
             channels,
+            pending_flow_properties: None,
+            properties_focus_name: false,
             editing_properties_flow_id: None,
             properties_name_buffer: String::new(),
             properties_description_buffer: String::new(),
@@ -300,6 +308,7 @@ impl StromApp {
             meter_data: MeterDataStore::new(),
             spectrum_data: SpectrumDataStore::new(),
             loudness_data: LoudnessDataStore::new(),
+            audioprocessor_data: crate::audioprocessor::AudioProcessorDataStore::new(),
             latency_data: LatencyDataStore::new(),
             mediaplayer_data: MediaPlayerDataStore::new(),
             seek_throttle: SeekThrottle::new(),
@@ -324,6 +333,8 @@ impl StromApp {
                 .unwrap_or_default(),
             needs_initial_settings_apply: true,
             system_info: None,
+            capabilities: crate::capabilities::CapabilitiesState::Loading,
+            capabilities_generation: Default::default(),
             auth_status: None,
             checking_auth: false,
             show_import_dialog: false,
@@ -383,6 +394,9 @@ impl StromApp {
             block_thumbnails: std::collections::HashMap::new(),
             block_thumbnail_fetch_times: std::collections::HashMap::new(),
             block_thumbnail_loading: std::collections::HashSet::new(),
+            devtools_link_pending: std::collections::HashSet::new(),
+            devtools_link_inbox: Default::default(),
+            devtools_link_warning: None,
             qr_inline: None,
             qr_cache: crate::qr::QrCache::new(),
             recorder_filenames: std::collections::HashMap::new(),
@@ -402,26 +416,6 @@ impl StromApp {
         app.load_version(cc.egui_ctx.clone());
 
         app
-    }
-
-    /// Create a new application instance with shutdown handler (native mode only).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn new_with_shutdown(
-        cc: &eframe::CreationContext<'_>,
-        port: u16,
-        tls_enabled: bool,
-        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
-        let scheme = if tls_enabled { "https" } else { "http" };
-        let api_base_url = format!("{}://localhost:{}/api", scheme, port);
-        Self::new_internal(
-            cc,
-            api_base_url,
-            Some(shutdown_flag),
-            port,
-            tls_enabled,
-            None,
-        )
     }
 
     /// Create a new application instance with shutdown handler and auth token (native mode only).
@@ -452,8 +446,8 @@ impl StromApp {
         tracing::debug!("Applying theme: {:?}", self.settings.theme);
 
         let visuals = match self.settings.theme {
-            ThemePreference::EguiDark => egui::Visuals::dark(),
-            ThemePreference::EguiLight => egui::Visuals::light(),
+            ThemePreference::EguiDark => themes::egui_dark(),
+            ThemePreference::EguiLight => themes::egui_light(),
             ThemePreference::NordDark => themes::nord_dark(),
             ThemePreference::NordLight => themes::nord_light(),
             ThemePreference::TokyoNight => themes::tokyo_night(),
@@ -514,8 +508,5 @@ impl StromApp {
 
         // Connect the WebSocket with the channel sender
         ws_client.connect(self.channels.sender(), ctx);
-
-        // Store the WebSocket client to keep the connection alive
-        self.ws_client = Some(ws_client);
     }
 }

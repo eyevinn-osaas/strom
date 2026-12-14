@@ -1,7 +1,7 @@
 # Audio Mixer — Operator Guide
 
-> **Code is the source of truth.** This guide describes intended behaviour and may have
-> drifted from the current implementation. When in doubt, read the code and check the in-app UI.
+> **Code is the source of truth** — this may have drifted; read the code for the current
+> implementation, and check the in-app UI.
 
 A reference to the internal routing, signal flow and tap points of the
 strom **Audio Mixer** block. Written for audio engineers and mixer
@@ -54,6 +54,10 @@ flowchart LR
 | Groups (subgroups) | 0 – 32 (default 0) | Stereo. Each group has its own output **and** also feeds Main. |
 | Main output | 1 | Stereo. |
 | Monitor output | 1 | Stereo. Follows Main, switches to Solo bus on PFL/AFL. |
+
+The mixer runs at one sample rate, set by the **Sample Rate** property (default 48 kHz,
+construction-time). Every input is resampled to it, so inputs at different rates can be
+mixed, and every output (main, monitor, aux, group) runs at it.
 
 ---
 
@@ -151,8 +155,10 @@ Every channel can be independently routed to **Main**, to any of the
 - **Aux Sends** have an **individual send level per channel × per bus**
   (0.0 = no send, 2.0 = +6 dB send). Each aux send can independently
   be set to pre-fader or post-fader.
-- **All aux buses default to *post-fader***. Flip a bus to pre-fader
-  when using it for stage monitors or IEMs.
+- **All aux sends default to *post-fader***. Set the sends into a bus to
+  pre-fader when using it for stage monitors or IEMs. Pre/post is a
+  construction-time setting: changing it rebuilds the mixer when the
+  flow restarts, it does not switch live.
 
 ### Quick routing matrix view
 
@@ -223,6 +229,8 @@ headphone monitoring.
      ┌─ from EVERY channel ────────────────────────────────┐
      │   PFL tap (pre-fader)  ─► PFL switch ──┐            │
      │   AFL tap (post-fader) ─► AFL switch ──┤            │
+     ├─ from EVERY aux and group master ──────┤            │
+     │   AFL tap (post-master) ─► AFL switch ─┤            │
      │                                        ▼            │
      │                                   SOLO MIX          │
      └────────────────────────────────────────┬────────────┘
@@ -234,22 +242,23 @@ headphone monitoring.
 
 **Behaviour:**
 
-- When **no channel** has PFL or AFL active, the Monitor bus is fed by
+- When **nothing** has PFL or AFL active, the Monitor bus is fed by
   the **Main output** — you hear what FOH hears.
-- As soon as **any channel** has PFL or AFL engaged, the Monitor bus
-  **automatically switches** to the **Solo bus** — you hear only the
-  soloed channels.
+- As soon as **any channel** has PFL or AFL engaged, or any aux or group
+  bus has AFL engaged, the Monitor bus **automatically switches** to the
+  **Solo bus** — you hear only what is soloed.
 - Release all PFL/AFL buttons → Monitor returns to Main.
 
 The switchover is fully automatic. The operator only presses **PFL** or
-**AFL** on individual channels; the monitor source follows.
+**AFL** on individual channels or buses; the monitor source follows.
 
 | Button | Listens to | Affected by channel fader? |
 |---|---|---|
 | **PFL** | Channel pre-fader tap | **No** — independent of fader/mute. |
 | **AFL** | Channel post-fader tap | **Yes** — tracks fader and mute. |
+| **Aux / Group AFL** | Bus post-master tap | **Yes** — tracks the bus master fader and mute. |
 
-Multiple PFL/AFL channels can be active simultaneously — they sum into
+Multiple PFL/AFL taps can be active simultaneously — they sum into
 the Solo bus.
 
 ---
@@ -319,6 +328,7 @@ All meters update at **100 ms** and report RMS, Peak and Decay.
 | Number of channels | 8 |
 | Number of aux buses | 0 |
 | Number of groups | 0 |
+| Sample rate | 48 kHz |
 | Main fader | 1.0 (unity) |
 | Main mute | Off |
 | Main Compressor | disabled |
@@ -349,10 +359,69 @@ discontinuity click of a hard step.
 | Groups | 0 | 32 |
 | EQ bands per strip | — | 4 (Low / Low-Mid / Hi-Mid / High) |
 
-Channel count, aux-bus count and group count are **construction-time
-properties** — they define how the mixer is built and require restarting
-the flow to change. Everything else (faders, mutes, sends, processing
-parameters, routing switches, PFL/AFL) is live-editable.
+These are **construction-time properties** — they define how the mixer is
+built and require restarting the flow to change:
+
+- channel, aux-bus and group counts
+- aux send pre/post-fader
+- sample rate
+- DSP backend (strom-dsp or LSP LV2, see below)
+- Force Live, Latency, Internal Bus Latency and Min Upstream Latency
+
+Everything else (faders, mutes, send levels, processing parameters,
+routing switches, PFL/AFL) is live-editable.
+
+### DSP backend
+
+The gate, compressor, EQ and limiter come from one of two DSP backends,
+chosen with the mixer's **DSP Backend** property:
+
+| Backend | What it is |
+|---|---|
+| **strom-dsp** (default) | Built into Strom. Nothing to install. |
+| **LSP LV2** | The external LSP plugin suite, as LV2 plugins. Not shipped with Strom: install it yourself, see below. |
+
+A mixer with no DSP Backend set, or with a value Strom does not know, uses
+strom-dsp. A flow that names LSP LV2 keeps it. Strom no longer ships the Rust
+backend (lsp-plugins-rs); a flow saved with it uses strom-dsp.
+
+LSP LV2 was called `lv2` in earlier versions; its value is now `lsp-lv2`.
+Strom still reads `lv2` (and `rust`), and rewrites them to `lsp-lv2` (and
+`stromdsp`) when it loads a flow or receives one through the API, so the
+flow is saved with the new value.
+
+#### Using the LSP plugins (LSP LV2)
+
+Strom does not ship the LSP plugins, in any package or Docker image. To use
+them, install them on the host next to Strom:
+
+1. Install the LSP LV2 plugins. On Debian and Ubuntu: `apt install lsp-plugins-lv2`.
+   On other systems, get them from the LSP project.
+2. Make sure GStreamer has its LV2 wrapper (the `lv2` plugin in
+   gst-plugins-bad), and that it finds the plugins. Check with
+   `gst-inspect-1.0 lsp-plug-in-plugins-lv2-compressor-stereo`. If the
+   plugins are installed outside the standard LV2 paths, point `LV2_PATH`
+   at them.
+3. Restart Strom, then set **DSP Backend** to **LSP LV2** on the mixer and
+   restart the flow.
+
+The mixer uses the stereo gate, compressor, parametric equalizer x8 and
+limiter. If one of them is missing, that stage passes audio through
+unprocessed and Strom logs an error naming it. The flow still runs, so check
+the log after switching.
+
+In Docker, build your own image on top of Strom's and install the plugins
+there; the base image is Ubuntu.
+
+On strom-dsp, compared with LSP LV2 and the removed Rust backend:
+
+- **Compressor threshold**: the same scale. A threshold sounds the same as
+  it did on Rust or LSP LV2.
+- **Limiter**: holds its threshold as a ceiling, with a 20 ms release.
+- **Latency**: the main limiter looks ahead 5 ms, also while it is disabled,
+  so the main output is 5 ms later than on LSP LV2.
+- **Enable / disable**: switching gate, compressor, EQ or limiter on or off
+  fades instead of switching hard.
 
 ---
 
@@ -364,8 +433,8 @@ parameters, routing switches, PFL/AFL) is live-editable.
 | **Post-fader** | Tapped *after* the channel fader and mute — tracks them. |
 | **PFL** | Pre-Fader Listen. Solo-style listen tap from before the fader. |
 | **AFL** | After-Fader Listen. Solo-style listen tap from after the fader. |
-| **Solo bus** | Internal mix that sums all active PFL + AFL sends. |
-| **Monitor bus** | The bus driving the operator's control-room / headphone output. Automatically fed by Main, or by Solo when any PFL/AFL is engaged. |
+| **Solo bus** | Internal mix that sums all active PFL + AFL taps, from channels and from aux/group masters. |
+| **Monitor bus** | The bus driving the operator's control-room / headphone output. Automatically fed by Main, or by Solo when any PFL/AFL (channel, aux or group) is engaged. |
 | **Group / Subgroup** | A stereo sub-master that channels can be routed into. Has its own output **and** feeds Main. |
 | **Aux bus** | A stereo send bus, independent of Main. Used for FX, monitors, IEMs, recorders. Each channel has its own send level into each aux. |
 | **Route to Main / Group** | A simple on/off routing switch. The destination bus's master fader sets the final level. |

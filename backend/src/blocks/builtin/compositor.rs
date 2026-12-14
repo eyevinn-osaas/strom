@@ -15,10 +15,15 @@
 //! - Automatic fallback from GPU to CPU when OpenGL is unavailable
 //!
 //! GPU backend chain: queue -> glupload -> glcolorconvert -> [thumb_tee] -> glvideomixerelement -> gldownload -> capsfilter
-//! CPU backend chain: queue -> videoconvert -> [thumb_tee] -> compositor -> capsfilter
+//! CPU backend chain: queue -> input -> videoconvert -> [thumb_tee] -> compositor -> capsfilter
+//!
+//! On the CPU backend, each input's `input` (an `identity`) downloads GL, CUDA,
+//! D3D12 or D3D11 memory before the `videoconvert`, decided from the negotiated
+//! caps (`gst::download_front`): `compositor` takes system memory only.
 
 use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
 use crate::gpu;
+use crate::gst::download_front;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::collections::HashMap;
@@ -80,16 +85,17 @@ impl BlockBuilder for CompositorBuilder {
         let preference = parse_compositor_preference(properties);
         let backend = select_compositor(preference).unwrap_or(CompositorBackend::Software);
 
-        // Create input pads dynamically - map to queue or converter depending on settings
+        // Create input pads dynamically - map to the queue, or without queues to
+        // the backend's first input element
         let mut inputs = Vec::new();
         for i in 0..num_inputs {
             let internal_element_id = if use_queues {
                 format!("queue_{}", i)
             } else {
-                // Direct connection to converter element
+                // GPU: the upload. CPU: the input's front, ahead of its converter.
                 match backend {
                     CompositorBackend::OpenGL => format!("glupload_{}", i),
-                    CompositorBackend::Software => format!("videoconvert_{}", i),
+                    CompositorBackend::Software => format!("input_{}", i),
                 }
             };
 
@@ -255,6 +261,7 @@ fn build_opengl_compositor(
 
     // Set latency properties
     set_mixer_latency_properties(&mixer, properties);
+    crate::gst::aggregator_start::disarm_start_time_selection(&mixer);
 
     // Request pads and set their properties in NULL state
     info!("Requesting {} GL mixer sink pads in NULL state", num_inputs);
@@ -462,10 +469,11 @@ fn build_software_compositor(
     let mixer_id = format!("{}:mixer", instance_id);
     let mixer = gst::ElementFactory::make("compositor")
         .name(&mixer_id)
+        .property("force-live", force_live)
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("compositor: {}", e)))?;
 
-    info!("CPU mixer created");
+    info!("CPU mixer created with force-live={}", force_live);
 
     // Set mixer properties
     // Note: compositor element uses different property names than glvideomixerelement
@@ -473,12 +481,9 @@ fn build_software_compositor(
         mixer.set_property_from_str("background", background);
     }
 
-    // Note: compositor element has force-live as read-only (unlike glvideomixerelement)
-    // so we don't set it here - it defaults based on whether live sources are connected
-    let _ = force_live; // Acknowledge parameter even though we can't use it for CPU backend
-
     // Set latency properties
     set_mixer_latency_properties(&mixer, properties);
+    crate::gst::aggregator_start::disarm_start_time_selection(&mixer);
 
     // Request pads and set their properties
     info!("Requesting {} CPU mixer sink pads", num_inputs);
@@ -529,6 +534,29 @@ fn build_software_compositor(
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("videoconvert_{}: {}", i, e)))?;
 
+        // The front: GPU memory is downloaded before the converter, which
+        // with `compositor` behind it takes system memory only.
+        let input_id = format!("{}:input_{}", instance_id, i);
+        let input = gst::ElementFactory::make("identity")
+            .name(&input_id)
+            .property("silent", true)
+            .build()
+            .map_err(|e| BlockBuildError::ElementCreation(format!("input_{}: {}", i, e)))?;
+        let convert_sink = convert.static_pad("sink").ok_or_else(|| {
+            BlockBuildError::ElementCreation(format!("videoconvert_{} has no sink pad", i))
+        })?;
+        download_front::install(
+            &input,
+            &convert_sink,
+            &input_id,
+            &format!("Compositor input {} (software)", i),
+        );
+        internal_links.push((
+            ElementPadRef::pad(&input_id, "src"),
+            ElementPadRef::pad(&convert_id, "sink"),
+        ));
+
+        elements.push((input_id.clone(), input));
         elements.push((convert_id.clone(), convert));
         let mixer_pad_name = sink_pad.name().to_string();
 
@@ -547,30 +575,20 @@ fn build_software_compositor(
             let queue = create_input_queue(&queue_id, i)?;
             elements.push((queue_id.clone(), queue));
 
-            // Link: queue -> videoconvert -> [thumb_tee] -> mixer
             internal_links.push((
                 ElementPadRef::pad(&queue_id, "src"),
-                ElementPadRef::pad(&convert_id, "sink"),
-            ));
-            internal_links.push((
-                ElementPadRef::pad(&convert_id, "src"),
-                ElementPadRef::pad(&thumb_tee_id, "sink"),
-            ));
-            internal_links.push((
-                ElementPadRef::pad(&thumb_tee_id, "src_0"),
-                ElementPadRef::pad(&mixer_id, &mixer_pad_name),
-            ));
-        } else {
-            // Link: videoconvert -> [thumb_tee] -> mixer
-            internal_links.push((
-                ElementPadRef::pad(&convert_id, "src"),
-                ElementPadRef::pad(&thumb_tee_id, "sink"),
-            ));
-            internal_links.push((
-                ElementPadRef::pad(&thumb_tee_id, "src_0"),
-                ElementPadRef::pad(&mixer_id, &mixer_pad_name),
+                ElementPadRef::pad(&input_id, "sink"),
             ));
         }
+        // Link: [queue ->] input -> videoconvert -> [thumb_tee] -> mixer
+        internal_links.push((
+            ElementPadRef::pad(&convert_id, "src"),
+            ElementPadRef::pad(&thumb_tee_id, "sink"),
+        ));
+        internal_links.push((
+            ElementPadRef::pad(&thumb_tee_id, "src_0"),
+            ElementPadRef::pad(&mixer_id, &mixer_pad_name),
+        ));
     }
 
     // Add output elements and links
@@ -881,14 +899,17 @@ fn compositor_definition() -> BlockDefinition {
                     EnumValue {
                         value: "auto".to_string(),
                         label: Some("Auto (GPU first, then CPU)".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "gpu".to_string(),
                         label: Some("GPU Only (OpenGL)".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "cpu".to_string(),
                         label: Some("CPU Only (Software)".to_string()),
+                        visible_when: None,
                     },
                 ],
             },
@@ -900,6 +921,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Number of inputs
         ExposedProperty {
@@ -915,6 +937,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Output resolution
         ExposedProperty {
@@ -932,6 +955,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Background
         ExposedProperty {
@@ -943,14 +967,17 @@ fn compositor_definition() -> BlockDefinition {
                     EnumValue {
                         value: "black".to_string(),
                         label: Some("Black".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "white".to_string(),
                         label: Some("White".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "transparent".to_string(),
                         label: Some("Transparent".to_string()),
+                        visible_when: None,
                     },
                 ],
             },
@@ -962,6 +989,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Latency
         ExposedProperty {
@@ -977,6 +1005,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Min upstream latency
         ExposedProperty {
@@ -992,6 +1021,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Force live mode
         ExposedProperty {
@@ -1007,6 +1037,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Use queues
         ExposedProperty {
@@ -1022,6 +1053,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // GL output (GPU only)
         ExposedProperty {
@@ -1037,6 +1069,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
     ];
 
@@ -1059,6 +1092,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
 
         // YPos
@@ -1075,6 +1109,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
 
         // Width
@@ -1091,6 +1126,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
 
         // Height
@@ -1107,6 +1143,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
 
         // Alpha
@@ -1123,6 +1160,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
 
         // Z-Order
@@ -1139,6 +1177,7 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
 
         // Sizing Policy (GPU only)
@@ -1154,10 +1193,12 @@ fn compositor_definition() -> BlockDefinition {
                     EnumValue {
                         value: "none".to_string(),
                         label: Some("None (Stretch to Fill)".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "keep-aspect-ratio".to_string(),
                         label: Some("Keep Aspect Ratio".to_string()),
+                        visible_when: None,
                     },
                 ],
             },
@@ -1169,13 +1210,14 @@ fn compositor_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
     }
 
     BlockDefinition {
         id: "builtin.compositor".to_string(),
-        name: "Video Compositor".to_string(),
-        description: "Video compositor supporting both GPU (OpenGL) and CPU backends. Combines multiple video inputs with positioning, scaling, and alpha blending.".to_string(),
+        name: "Video Compositor (deprecated)".to_string(),
+        description: "Deprecated: no longer maintained; use the Vision Mixer. Video compositor supporting both GPU (OpenGL) and CPU backends. Combines multiple video inputs with positioning, scaling, and alpha blending.".to_string(),
         category: "Video".to_string(),
         exposed_properties,
         external_pads: ExternalPads {
@@ -1210,5 +1252,65 @@ fn compositor_definition() -> BlockDefinition {
             height: Some(2.5),
             ..Default::default()
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a CPU compositor block with the given `force_live` value.
+    ///
+    /// `compositor_preference = "cpu"` pins the backend so the test exercises
+    /// `build_software_compositor` regardless of whether GL is available on the
+    /// host — otherwise `Auto` would pick the GL path on most dev machines.
+    fn build_cpu_compositor(force_live: bool) -> BlockBuildResult {
+        let _ = gst::init();
+
+        let mut properties = HashMap::new();
+        properties.insert(
+            "compositor_preference".to_string(),
+            PropertyValue::String("cpu".to_string()),
+        );
+        properties.insert("num_inputs".to_string(), PropertyValue::Int(2));
+        properties.insert("force_live".to_string(), PropertyValue::Bool(force_live));
+
+        let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
+        CompositorBuilder
+            .build("test_comp", &properties, &ctx)
+            .expect("CPU compositor should build")
+    }
+
+    /// Read `force-live` off the mixer element in a build result.
+    fn mixer_force_live(result: &BlockBuildResult) -> bool {
+        let (_, mixer) = result
+            .elements
+            .iter()
+            .find(|(id, _)| id.as_str() == "test_comp:mixer")
+            .expect("build result must contain the mixer element");
+        mixer.property::<bool>("force-live")
+    }
+
+    /// `force-live` on `compositor` is construct-only: it must be passed to
+    /// `ElementFactory::make(...).property(...)`, not set afterwards. Setting it
+    /// after `build()` silently leaves the element at its `false` default, so
+    /// this asserts the property actually took.
+    #[test]
+    fn cpu_mixer_honours_force_live_true() {
+        let result = build_cpu_compositor(true);
+        assert!(
+            mixer_force_live(&result),
+            "CPU mixer must report force-live=true when the block is built with force_live true"
+        );
+    }
+
+    /// The counterpart: `force_live=false` must not be silently upgraded.
+    #[test]
+    fn cpu_mixer_honours_force_live_false() {
+        let result = build_cpu_compositor(false);
+        assert!(
+            !mixer_force_live(&result),
+            "CPU mixer must report force-live=false when the block is built with force_live false"
+        );
     }
 }

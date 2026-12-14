@@ -1,11 +1,14 @@
 //! Block definitions and instances for reusable element groupings.
 
+pub use crate::property_condition::{
+    effective_properties, write_refusal, IgnoredValue, PropertyCondition,
+};
 use crate::{discovery::DeviceCategory, MediaType, PropertyValue};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
 
 /// Enum value with optional label for display
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EnumValue {
     /// The actual value stored/used
@@ -14,6 +17,11 @@ pub struct EnumValue {
     /// Optional human-readable label for UI display
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+
+    /// Offer this value only while the condition holds. A stored value whose
+    /// condition is false fails the block build. See [`PropertyCondition`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<PropertyCondition>,
 }
 
 /// Stream content selector for blocks that handle both audio and video.
@@ -161,6 +169,12 @@ pub struct ExposedProperty {
     /// default behaviour without an added field. Read via `persist()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist: Option<bool>,
+
+    /// Show and apply this property only while the condition holds. While it
+    /// is false the UI hides the property and the block is built as if it
+    /// were unset; the stored value is kept. See [`PropertyCondition`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<PropertyCondition>,
 }
 
 impl ExposedProperty {
@@ -371,11 +385,27 @@ pub struct BlockCategoriesResponse {
 /// GStreamer's default is 200ms; we use 40ms for lower latency on LAN.
 pub const DEFAULT_JITTERBUFFER_LATENCY_MS: i64 = 40;
 
+/// WHEP Input: how long a video stream may send nothing before it gives up
+/// its video output, in milliseconds. Default, and the range the block clamps to.
+pub const DEFAULT_WHEP_VIDEO_STREAM_TIMEOUT_MS: u64 = 2000;
+pub const MIN_WHEP_VIDEO_STREAM_TIMEOUT_MS: u64 = 100;
+pub const MAX_WHEP_VIDEO_STREAM_TIMEOUT_MS: u64 = 60_000;
+
+/// WHEP Input `video_assignment` values.
+pub const WHEP_VIDEO_ASSIGNMENT_FILL: &str = "fill";
+pub const WHEP_VIDEO_ASSIGNMENT_NEWEST: &str = "newest";
+
 /// Default SRT URI for output (listener mode).
 pub const DEFAULT_SRT_OUTPUT_URI: &str = "srt://:5000?mode=listener";
 
 /// Default SRT URI for input (caller connecting to the output listener).
 pub const DEFAULT_SRT_INPUT_URI: &str = "srt://127.0.0.1:5000?mode=caller";
+
+/// Default RTMP URL for output.
+///
+/// Deliberately a loopback address: a default that reached a real server would
+/// publish a programme by accident on the first flow start.
+pub const DEFAULT_RTMP_LOCATION: &str = "rtmp://127.0.0.1:1935/live/stream";
 
 /// Default SRT latency in milliseconds.
 pub const DEFAULT_SRT_LATENCY_MS: i32 = 125;
@@ -400,6 +430,19 @@ pub const DEFAULT_SRT_WAIT_FOR_CONNECTION: bool = false;
 /// GStreamer's latency query, not internal buffering. SRT already handles
 /// jitter, so tsdemux doesn't need to add additional latency margin.
 pub const DEFAULT_TSDEMUX_LATENCY_MS: i32 = 0;
+
+/// Default for the MPEG-TS/SRT input's `map_audio_by_pid`: off, so the first
+/// audio streams to arrive take the audio outputs in order.
+pub const DEFAULT_MPEGTSSRT_MAP_AUDIO_BY_PID: bool = false;
+
+/// Default for retiming a demuxed MPEG-TS stream from when its data arrives
+/// (with `ignore-pcr`), instead of from the first PES tsdemux parsed.
+pub const DEFAULT_TS_ARRIVAL_RETIMING: bool = true;
+
+/// Default margin, in milliseconds, that a retimed MPEG-TS stream keeps inside
+/// its latency budget: the latest stream is due this long before its deadline,
+/// the arrival minus the SRT latency. Covers jitter within one stream.
+pub const DEFAULT_TS_ARRIVAL_MARGIN_MS: i64 = 100;
 
 /// Default MTU for EFP fragmentation (bytes).
 pub const DEFAULT_EFP_MTU: u32 = 1400;
@@ -453,6 +496,7 @@ pub fn common_video_resolution_enum_values(include_empty: bool) -> Vec<EnumValue
         values.push(EnumValue {
             value: String::new(),
             label: Some("-".to_string()),
+            visible_when: None,
         });
     }
 
@@ -460,6 +504,7 @@ pub fn common_video_resolution_enum_values(include_empty: bool) -> Vec<EnumValue
         values.push(EnumValue {
             value: (*value).to_string(),
             label: Some((*label).to_string()),
+            visible_when: None,
         });
     }
 
@@ -508,6 +553,7 @@ pub fn common_video_pixel_format_enum_values(include_empty: bool) -> Vec<EnumVal
         values.push(EnumValue {
             value: String::new(),
             label: Some("-".to_string()),
+            visible_when: None,
         });
     }
 
@@ -515,6 +561,7 @@ pub fn common_video_pixel_format_enum_values(include_empty: bool) -> Vec<EnumVal
         values.push(EnumValue {
             value: (*value).to_string(),
             label: Some((*label).to_string()),
+            visible_when: None,
         });
     }
 
@@ -546,6 +593,7 @@ pub fn common_video_framerate_enum_values(include_empty: bool) -> Vec<EnumValue>
         values.push(EnumValue {
             value: String::new(),
             label: Some("-".to_string()),
+            visible_when: None,
         });
     }
 
@@ -553,10 +601,136 @@ pub fn common_video_framerate_enum_values(include_empty: bool) -> Vec<EnumValue>
         values.push(EnumValue {
             value: (*value).to_string(),
             label: Some((*label).to_string()),
+            visible_when: None,
         });
     }
 
     values
+}
+
+/// Common audio sample rates for use in block property dropdowns.
+/// Each entry is (rate in Hz, label).
+pub const COMMON_AUDIO_SAMPLE_RATES: &[(u32, &str)] = &[
+    (8000, "8 kHz - Telephony"),
+    (11025, "11.025 kHz - Low Quality"),
+    (16000, "16 kHz - Wideband"),
+    (22050, "22.05 kHz - Medium Quality"),
+    (32000, "32 kHz - Miniature Disc"),
+    (44100, "44.1 kHz - CD Quality"),
+    (48000, "48 kHz - Professional"),
+    (88200, "88.2 kHz - High-Res 2x CD"),
+    (96000, "96 kHz - High-Res Professional"),
+    (176400, "176.4 kHz - Very High-Res 4x CD"),
+    (192000, "192 kHz - Very High-Res Professional"),
+];
+
+/// Default sample rate for blocks that run all their audio at one rate
+/// (the audio mixer, the live audio router).
+pub const DEFAULT_AUDIO_SAMPLE_RATE: u32 = 48_000;
+
+/// Get common audio sample rates as EnumValue list for block properties.
+/// Values are the rate in Hz as a decimal string. Set `include_empty` to true
+/// to add an empty "-" option at the start.
+pub fn common_audio_sample_rate_enum_values(include_empty: bool) -> Vec<EnumValue> {
+    let mut values = Vec::new();
+
+    if include_empty {
+        values.push(EnumValue {
+            value: String::new(),
+            label: Some("-".to_string()),
+            visible_when: None,
+        });
+    }
+
+    for (rate, label) in COMMON_AUDIO_SAMPLE_RATES {
+        values.push(EnumValue {
+            value: rate.to_string(),
+            label: Some((*label).to_string()),
+            visible_when: None,
+        });
+    }
+
+    values
+}
+
+/// Look up a sample rate in `COMMON_AUDIO_SAMPLE_RATES`. Accepts the enum's
+/// string form ("48000") or an integer. Returns `None` for an empty, unknown
+/// or malformed value.
+pub fn parse_common_audio_sample_rate(value: &PropertyValue) -> Option<u32> {
+    let rate = match value {
+        PropertyValue::String(s) => s.trim().parse::<u32>().ok()?,
+        PropertyValue::Int(i) => u32::try_from(*i).ok()?,
+        PropertyValue::UInt(u) => u32::try_from(*u).ok()?,
+        _ => return None,
+    };
+    COMMON_AUDIO_SAMPLE_RATES
+        .iter()
+        .any(|(r, _)| *r == rate)
+        .then_some(rate)
+}
+
+/// An audio channel choice as audio channel properties store it: `"N"` for a
+/// channel count, or `"N:0xMASK"` for a count with an explicit GStreamer
+/// `channel-mask` (`0x0` = unpositioned, `0x3f` = 5.1, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioChannelConfig {
+    pub channels: u32,
+    pub channel_mask: Option<u64>,
+}
+
+/// Parse `"N"` or `"N:0xMASK"` into an [`AudioChannelConfig`]. Returns `None`
+/// for an empty or malformed value, or a zero channel count.
+pub fn parse_audio_channel_config(value: &str) -> Option<AudioChannelConfig> {
+    let (channels, mask) = match value.trim().split_once(':') {
+        Some((channels, mask)) => {
+            let hex = mask.trim().strip_prefix("0x")?;
+            (channels, Some(u64::from_str_radix(hex, 16).ok()?))
+        }
+        None => (value.trim(), None),
+    };
+    let channels = channels.trim().parse::<u32>().ok().filter(|c| *c > 0)?;
+    Some(AudioChannelConfig {
+        channels,
+        channel_mask: mask,
+    })
+}
+
+/// Channel choices for a block's audio channel property, as `(value, label)`
+/// in the form [`parse_audio_channel_config`] reads. Plain counts of 3 or more
+/// are parallel channels with no speaker layout; the surround choices carry
+/// one.
+pub const AUDIO_CHANNEL_CHOICES: &[(&str, &str)] = &[
+    ("1", "1 (Mono)"),
+    ("2", "2 (Stereo)"),
+    ("4", "4 (multichannel)"),
+    ("6", "6 (multichannel)"),
+    ("8", "8 (multichannel)"),
+    ("16", "16 (multichannel)"),
+    ("4:0x33", "4 - Quad Surround"),
+    ("6:0x3f", "6 - 5.1 Surround"),
+    ("8:0xc3f", "8 - 7.1 Surround"),
+];
+
+/// [`AUDIO_CHANNEL_CHOICES`] as `EnumValue`s, led by an empty "Default
+/// (device)" choice when `device_default` is set.
+pub fn audio_channel_enum_values(device_default: bool) -> Vec<EnumValue> {
+    let default = device_default.then(|| EnumValue {
+        value: String::new(),
+        label: Some("Default (device)".to_string()),
+        visible_when: None,
+    });
+    default
+        .into_iter()
+        .chain(
+            AUDIO_CHANNEL_CHOICES
+                .iter()
+                .map(|(value, label)| EnumValue {
+                    value: (*value).to_string(),
+                    label: Some((*label).to_string()),
+                    visible_when: None,
+                }),
+        )
+        .collect()
 }
 
 /// Pixel formats accepted by `decklinkvideosrc` and `decklinkvideosink`'s
@@ -581,6 +755,7 @@ pub fn decklink_video_format_enum_values() -> Vec<EnumValue> {
         .map(|(value, label)| EnumValue {
             value: (*value).to_string(),
             label: Some((*label).to_string()),
+            visible_when: None,
         })
         .collect()
 }
@@ -610,4 +785,69 @@ where
 {
     let sorted: BTreeMap<_, _> = map.iter().collect();
     sorted.serialize(serializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_channel_config_parses_count_and_mask() {
+        type Expected = Option<(u32, Option<u64>)>;
+        let cases: &[(&str, Expected)] = &[
+            ("2", Some((2, None))),
+            ("6", Some((6, None))),
+            ("4:0x0", Some((4, Some(0)))),
+            ("6:0x3f", Some((6, Some(0x3f)))),
+            ("8:0xc3f", Some((8, Some(0xc3f)))),
+            ("", None),
+            ("0", None),
+            ("six", None),
+            ("6:3f", None),
+            ("6:0xzz", None),
+        ];
+        for (value, expected) in cases {
+            let parsed = parse_audio_channel_config(value).map(|c| (c.channels, c.channel_mask));
+            assert_eq!(parsed, *expected, "{:?}", value);
+        }
+    }
+
+    #[test]
+    fn parse_common_audio_sample_rate_accepts_listed_rates_only() {
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::String("44100".into())),
+            Some(44100)
+        );
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::Int(48000)),
+            Some(48000)
+        );
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::UInt(96000)),
+            Some(96000)
+        );
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::String(String::new())),
+            None
+        );
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::String("12345".into())),
+            None
+        );
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::Int(-1)),
+            None
+        );
+        assert_eq!(
+            parse_common_audio_sample_rate(&PropertyValue::Float(48000.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn default_audio_sample_rate_is_a_common_rate() {
+        assert!(COMMON_AUDIO_SAMPLE_RATES
+            .iter()
+            .any(|(r, _)| *r == DEFAULT_AUDIO_SAMPLE_RATE));
+    }
 }

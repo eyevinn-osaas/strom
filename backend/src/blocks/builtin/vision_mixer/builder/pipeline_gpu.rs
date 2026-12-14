@@ -51,10 +51,16 @@ pub(super) fn build_gpu_pipeline(
 
     // --- Distribution output chain ---
     // queue_post_dist decouples the compositor from downstream processing.
-    // With gl_download=true:  mixer → queue_post_dist → tee_pgm → gldownload → capsfilter → queue_dist_out
-    // With gl_download=false: mixer → queue_post_dist → tee_pgm → capsfilter(GLMemory) → queue_dist_out
-    // The capsfilter on the false path enforces pgm_framerate/resolution while
-    // keeping memory in GL — without it, the framerate property is silently ignored.
+    // mixer → queue_post_dist → tee_pgm → capsfilter(GLMemory) → queue_dist_out
+    // PGM leaves the block in GL memory, which is what the mixer produces: each
+    // consumer adapts its own input (docs/BLOCK_GUIDELINES.md, "GStreamer
+    // Memory Formats"). The capsfilter enforces pgm_framerate/resolution —
+    // without it, the framerate property is silently ignored.
+    //
+    // The capsfilters carry no pixel format: the GL mixer emits RGBA, and
+    // output_format applies to the CPU backend only. A non-RGBA pin here
+    // (NV12, BGRA) never negotiates, and an alpha-less pin on mixer:src would
+    // strip the alpha of every DSK graphic and border underlay feeding it.
     let q_post_dist_id = p.id("queue_post_dist");
     let queue_post_dist = elements::make_queue(&q_post_dist_id)?;
     let tee_pgm_id = p.id("tee_pgm");
@@ -99,55 +105,29 @@ pub(super) fn build_gpu_pipeline(
         ElementPadRef::pad(&q_post_dist_id, "src"),
         ElementPadRef::pad(&tee_pgm_id, "sink"),
     ));
-    if p.gl_download {
-        let dl_dist_id = p.id("gldownload_dist");
-        let gldownload_dist = elements::make_element("gldownload", "gldownload_dist")?;
-        gldownload_dist.set_property("name", &dl_dist_id);
-        let cf_dist_id = p.id("capsfilter_dist");
-        let capsfilter_dist = gst::ElementFactory::make("capsfilter")
-            .name(&cf_dist_id)
-            .property("caps", p.pgm_caps())
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_dist: {}", e)))?;
-        elems.push((dl_dist_id.clone(), gldownload_dist));
-        elems.push((cf_dist_id.clone(), capsfilter_dist));
-        links.push((
-            ElementPadRef::pad(&tee_pgm_id, "src_0"),
-            ElementPadRef::pad(&dl_dist_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&dl_dist_id, "src"),
-            ElementPadRef::pad(&cf_dist_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&cf_dist_id, "src"),
-            ElementPadRef::pad(&q_dist_out_id, "sink"),
-        ));
-    } else {
-        // GL passthrough: insert capsfilter with GLMemory feature so pgm_framerate
-        // is enforced without a download. The compositor's src pad will negotiate
-        // to this rate via downstream caps propagation.
-        let cf_dist_id = p.id("capsfilter_dist");
-        let capsfilter_dist = gst::ElementFactory::make("capsfilter")
-            .name(&cf_dist_id)
-            .property("caps", p.pgm_caps_glmem())
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_dist: {}", e)))?;
-        elems.push((cf_dist_id.clone(), capsfilter_dist));
-        links.push((
-            ElementPadRef::pad(&tee_pgm_id, "src_0"),
-            ElementPadRef::pad(&cf_dist_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&cf_dist_id, "src"),
-            ElementPadRef::pad(&q_dist_out_id, "sink"),
-        ));
-    }
+    // The compositor's src pad negotiates to pgm_framerate via downstream
+    // caps propagation.
+    let cf_dist_id = p.id("capsfilter_dist");
+    let capsfilter_dist = gst::ElementFactory::make("capsfilter")
+        .name(&cf_dist_id)
+        .property("caps", p.pgm_caps_glmem())
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_dist: {}", e)))?;
+    elems.push((cf_dist_id.clone(), capsfilter_dist));
+    links.push((
+        ElementPadRef::pad(&tee_pgm_id, "src_0"),
+        ElementPadRef::pad(&cf_dist_id, "sink"),
+    ));
+    links.push((
+        ElementPadRef::pad(&cf_dist_id, "src"),
+        ElementPadRef::pad(&q_dist_out_id, "sink"),
+    ));
 
     // Queue to decouple tee_pgm from the multiview compositor (separate thread)
     let q_pgm_mv_id = p.id("queue_pgm_mv");
     let queue_pgm_mv = elements::make_queue(&q_pgm_mv_id)?;
     elements::suppress_latency_query(&queue_pgm_mv);
+    elements::answer_allocation_query(&queue_pgm_mv, p.backend);
     elems.push((q_pgm_mv_id.clone(), queue_pgm_mv));
 
     // DSK input element chains (elements only, links to mixer added later after video inputs)
@@ -159,6 +139,7 @@ pub(super) fn build_gpu_pipeline(
         let queue = elements::make_queue(&q_id)?;
         let glupload = elements::make_element("glupload", &up_id)?;
         let glcolorconvert = elements::make_element("glcolorconvert", &cc_id)?;
+        install_input_front(&queue, &glupload, &p.id(&format!("dsk_in_{}", i)));
 
         elems.push((q_id.clone(), queue));
         elems.push((up_id.clone(), glupload));
@@ -175,12 +156,86 @@ pub(super) fn build_gpu_pipeline(
         // NOTE: link to mixer is added later, after video input links, to ensure correct pad order
     }
 
+    // --- Stinger input ---
+    // queue → glupload → glcolorconvert → tee, feeding two dist mixer pads:
+    // the graphic, and the matte through a shader that turns it into alpha.
+    // The matte pad subtracts that alpha from what is already drawn, and the
+    // incoming source of a track-matte take blends by it (see
+    // `effects::stinger`). Links to the mixer come after the underlays.
+    if p.enable_stinger {
+        let q_id = p.id("queue_stinger");
+        let vc_id = p.id("videoconvert_stinger");
+        let up_id = p.id("glupload_stinger");
+        let cc_id = p.id("glcolorconvert_stinger");
+        let tee_id = p.id("tee_stinger");
+        let q_fill_id = p.id("queue_stinger_fill");
+        let q_matte_id = p.id("queue_stinger_matte");
+        let matte_id = p.id("stinger_matte");
+
+        // No GL input front here: the stinger source decodes in software to
+        // system memory, and the videoconvert below adapts its pixel format.
+        let queue = elements::make_queue(&q_id)?;
+        let glupload = elements::make_element("glupload", &up_id)?;
+        let matte = elements::make_glshader(&matte_id)?;
+        matte.set_property("fragment", crate::gst::shaders::stinger_matte_fragment());
+        matte.set_property(
+            "uniforms",
+            crate::gst::shaders::stinger_matte_uniforms(
+                strom_types::stinger::StingerLayout::MaskOnly,
+                false,
+            ),
+        );
+        elements::keep_input_size(&matte);
+        // Not an FX slot: the matte always renders. In passthrough the clip
+        // reaches the mixer as it is, and its own alpha becomes the matte.
+        crate::gst::shaders::request_passthrough(&matte, false);
+
+        elems.push((q_id.clone(), queue));
+        // Passes through what glupload takes and converts the rest: clips
+        // decode to whatever their codec gives (10-bit 4:4:4 with alpha for
+        // ProRes 4444), and each clip may differ from the last.
+        elems.push((
+            vc_id.clone(),
+            elements::make_element("videoconvert", &vc_id)?,
+        ));
+        elems.push((up_id.clone(), glupload));
+        elems.push((
+            cc_id.clone(),
+            elements::make_element("glcolorconvert", &cc_id)?,
+        ));
+        elems.push((tee_id.clone(), elements::make_tee(&tee_id)?));
+        elems.push((q_fill_id.clone(), elements::make_queue(&q_fill_id)?));
+        elems.push((q_matte_id.clone(), elements::make_queue(&q_matte_id)?));
+        elems.push((matte_id.clone(), matte));
+
+        for (from, to) in [
+            (&q_id, &vc_id),
+            (&vc_id, &up_id),
+            (&up_id, &cc_id),
+            (&cc_id, &tee_id),
+            (&q_matte_id, &matte_id),
+        ] {
+            links.push((
+                ElementPadRef::pad(from, "src"),
+                ElementPadRef::pad(to, "sink"),
+            ));
+        }
+        links.push((
+            ElementPadRef::pad(&tee_id, "src_0"),
+            ElementPadRef::pad(&q_fill_id, "sink"),
+        ));
+        links.push((
+            ElementPadRef::pad(&tee_id, "src_1"),
+            ElementPadRef::pad(&q_matte_id, "sink"),
+        ));
+    }
+
     // --- Multiview output chain ---
     // queue_post_mv decouples the compositor from downstream processing.
-    // With gl_download=true:  mv_comp → queue_post_mv → gldownload → capsfilter → tee_mv → queue_mv_out
-    // With gl_download=false: mv_comp → queue_post_mv → capsfilter(GLMemory) → tee_mv → queue_mv_out
-    // The capsfilter on the false path enforces multiview_framerate/resolution while
-    // keeping memory in GL — without it, the framerate property is silently ignored.
+    // mv_comp → queue_post_mv → capsfilter(GLMemory) → tee_mv → queue_mv_out
+    // Multiview leaves the block in GL memory, like PGM. The capsfilter enforces
+    // multiview_framerate/resolution — without it, the framerate property is
+    // silently ignored.
     let q_post_mv_id = p.id("queue_post_mv");
     let queue_post_mv = elements::make_queue(&q_post_mv_id)?;
     let tee_mv_id = p.id("tee_mv");
@@ -196,49 +251,21 @@ pub(super) fn build_gpu_pipeline(
         ElementPadRef::pad(&mv_comp_id, "src"),
         ElementPadRef::pad(&q_post_mv_id, "sink"),
     ));
-    if p.gl_download {
-        let dl_id = p.id("gldownload_mv");
-        let gldownload_mv = elements::make_element("gldownload", "gldownload_mv")?;
-        gldownload_mv.set_property("name", &dl_id);
-        let cf_mv_id = p.id("capsfilter_mv");
-        let capsfilter_mv = gst::ElementFactory::make("capsfilter")
-            .name(&cf_mv_id)
-            .property("caps", p.mv_caps())
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_mv: {}", e)))?;
-        elems.push((dl_id.clone(), gldownload_mv));
-        elems.push((cf_mv_id.clone(), capsfilter_mv));
-        links.push((
-            ElementPadRef::pad(&q_post_mv_id, "src"),
-            ElementPadRef::pad(&dl_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&dl_id, "src"),
-            ElementPadRef::pad(&cf_mv_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&cf_mv_id, "src"),
-            ElementPadRef::pad(&tee_mv_id, "sink"),
-        ));
-    } else {
-        // GL passthrough: insert capsfilter with GLMemory feature so mv_framerate
-        // is enforced without a download.
-        let cf_mv_id = p.id("capsfilter_mv");
-        let capsfilter_mv = gst::ElementFactory::make("capsfilter")
-            .name(&cf_mv_id)
-            .property("caps", p.mv_caps_glmem())
-            .build()
-            .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_mv: {}", e)))?;
-        elems.push((cf_mv_id.clone(), capsfilter_mv));
-        links.push((
-            ElementPadRef::pad(&q_post_mv_id, "src"),
-            ElementPadRef::pad(&cf_mv_id, "sink"),
-        ));
-        links.push((
-            ElementPadRef::pad(&cf_mv_id, "src"),
-            ElementPadRef::pad(&tee_mv_id, "sink"),
-        ));
-    }
+    let cf_mv_id = p.id("capsfilter_mv");
+    let capsfilter_mv = gst::ElementFactory::make("capsfilter")
+        .name(&cf_mv_id)
+        .property("caps", p.mv_caps_glmem())
+        .build()
+        .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter_mv: {}", e)))?;
+    elems.push((cf_mv_id.clone(), capsfilter_mv));
+    links.push((
+        ElementPadRef::pad(&q_post_mv_id, "src"),
+        ElementPadRef::pad(&cf_mv_id, "sink"),
+    ));
+    links.push((
+        ElementPadRef::pad(&cf_mv_id, "src"),
+        ElementPadRef::pad(&tee_mv_id, "sink"),
+    ));
     links.push((
         ElementPadRef::pad(&tee_mv_id, "src_0"),
         ElementPadRef::pad(&q_mv_out_id, "sink"),
@@ -258,7 +285,9 @@ pub(super) fn build_gpu_pipeline(
         .format(gst::Format::Time)
         .is_live(false)
         .automatic_eos(false)
-        .do_timestamp(true)
+        // The renderer stamps every buffer itself, for the mixer's next
+        // output frame (see `OverlayRenderer::next_output_time`).
+        .do_timestamp(false)
         .max_buffers(2)
         .leaky_type(gst_app::AppLeakyType::Upstream)
         .build();
@@ -288,10 +317,11 @@ pub(super) fn build_gpu_pipeline(
     // --- Border underlay sources ---
     // Zone borders render as solid-color compositor pads directly beneath
     // their content pads (see `gst::underlay`). One tiny videotestsrc per
-    // (region, input); the border color is set at runtime via
-    // `foreground-color`. Non-live → contributes no latency. Only built when
-    // PiPs are configured — zones (and thus borders) cannot exist without
-    // them.
+    // (region, input) pushes one frame, which the mixer pad holds while the
+    // border is configured or visible. The border color is set at runtime
+    // via `foreground-color` and a restart (`set_underlay_color`). Non-live,
+    // so it adds no latency. Only built when PiPs are configured: zones (and
+    // thus borders) cannot exist without them.
     if p.num_pips > 0 {
         let underlay_chains: Vec<String> = (0..p.num_inputs)
             .map(|i| format!("underlay_dist_{}", i))
@@ -302,8 +332,8 @@ pub(super) fn build_gpu_pipeline(
                     .collect::<Vec<_>>()
             }))
             .collect();
-        // Low framerate: the color only changes on border edits and the
-        // mixer keeps compositing the latest buffer between pushes.
+        // Each source pushes a single frame; the mixer pad repeats it
+        // (`repeat-after-eos`) while the border is configured or visible.
         let underlay_caps: gst::Caps =
             "video/x-raw,format=RGBA,width=16,height=16,framerate=5/1,pixel-aspect-ratio=1/1"
                 .parse()
@@ -312,12 +342,8 @@ pub(super) fn build_gpu_pipeline(
             let src_id = p.id(&format!("{}_src", name));
             let cf_id = p.id(&format!("{}_caps", name));
             let up_id = p.id(&format!("{}_upload", name));
-            let src = gst::ElementFactory::make("videotestsrc")
-                .name(&src_id)
-                .property("is-live", false)
-                .build()
+            let src = crate::gst::underlay::make_underlay_src(&src_id)
                 .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", src_id, e)))?;
-            src.set_property_from_str("pattern", "solid-color");
             let cf = gst::ElementFactory::make("capsfilter")
                 .name(&cf_id)
                 .property("caps", &underlay_caps)
@@ -349,6 +375,7 @@ pub(super) fn build_gpu_pipeline(
         let glupload = elements::make_element("glupload", &up_id)?;
         let glcolorconvert = elements::make_element("glcolorconvert", &cc_id)?;
         let tee = elements::make_tee(&tee_id)?;
+        install_input_front(&queue, &glupload, &p.id(&format!("video_in_{}", i)));
 
         elems.push((q_id.clone(), queue));
         elems.push((up_id.clone(), glupload));
@@ -385,7 +412,9 @@ pub(super) fn build_gpu_pipeline(
             // pixelate, ...). Sits before the tee so the look follows the
             // source everywhere: PGM, PVW, thumbnails and PiPs.
             let fx_look_id = p.id(&format!("fx_look_{}", i));
-            elems.push((fx_look_id.clone(), elements::make_glshader(&fx_look_id)?));
+            let fx_look = elements::make_glshader(&fx_look_id)?;
+            elements::keep_input_size(&fx_look);
+            elems.push((fx_look_id.clone(), fx_look));
             links.push((
                 ElementPadRef::pad(&cc_id, "src"),
                 ElementPadRef::pad(&fx_look_id, "sink"),
@@ -416,7 +445,9 @@ pub(super) fn build_gpu_pipeline(
             // shader transitions. Dist branch only — multiview thumbnails
             // and PVW stay clean during a wipe.
             let fx_take_id = p.id(&format!("fx_take_{}", i));
-            elems.push((fx_take_id.clone(), elements::make_glshader(&fx_take_id)?));
+            let fx_take = elements::make_glshader(&fx_take_id)?;
+            elements::keep_input_size(&fx_take);
+            elems.push((fx_take_id.clone(), fx_take));
             links.push((
                 ElementPadRef::pad(&q_dist_id, "src"),
                 ElementPadRef::pad(&fx_take_id, "sink"),
@@ -455,6 +486,20 @@ pub(super) fn build_gpu_pipeline(
                 ),
             ));
         }
+    }
+
+    // Stinger pads — after the underlays: graphic at the base index, matte
+    // at the next.
+    if p.enable_stinger {
+        let base = p.stinger_pad_base();
+        links.push((
+            ElementPadRef::pad(p.id("queue_stinger_fill"), "src"),
+            ElementPadRef::pad(&mixer_id, format!("sink_{}", base)),
+        ));
+        links.push((
+            ElementPadRef::pad(p.id("stinger_matte"), "src"),
+            ElementPadRef::pad(&mixer_id, format!("sink_{}", base + 1)),
+        ));
     }
 
     // Multiview compositor thumbnails: tee_i.src_1 → queue → mv_comp
@@ -561,14 +606,28 @@ pub(super) fn build_gpu_pipeline(
     // setup time (after linking, when the request pads exist).
     {
         let block_id = p.instance_id.to_string();
+        let flow_id = p.flow_id;
         let num_inputs = p.num_inputs;
         let num_pips = p.num_pips;
+        let underlay_state = std::sync::Arc::clone(&overlay_state);
+        let activity_state = std::sync::Arc::clone(&overlay_state);
         ctx.register_element_setup(Box::new(move |_flow_id, _events| {
             let (Some(mixer), Some(mv_comp)) = (dist_weak.upgrade(), mv_weak.upgrade()) else {
                 return;
             };
             super::super::geometry::install_caps_probes(
-                &block_id, &mixer, &mv_comp, num_inputs, num_pips,
+                flow_id, &block_id, &mixer, &mv_comp, num_inputs, num_pips,
+            );
+            // Border underlays hold a frame only while their border is
+            // configured or still visible.
+            if num_pips > 0 {
+                super::super::underlays::watch(&underlay_state, &mixer, &mv_comp);
+            }
+            super::super::activity::install_input_activity_probes(
+                &block_id,
+                &mixer,
+                &activity_state,
+                num_inputs,
             );
         }));
     }
@@ -590,4 +649,14 @@ pub(super) fn build_gpu_pipeline(
         bus_message_handler,
         pad_properties,
     })
+}
+
+/// Adapt an external video input's front to what its producer offers: the
+/// input's `queue` is where upstream's caps queries land, `glupload` is what
+/// they are answered by. `label` names the input in logs and errors, after its
+/// external pad. See [`crate::gst::gl_input_front`].
+fn install_input_front(queue: &gst::Element, glupload: &gst::Element, label: &str) {
+    if let Some(sink) = queue.static_pad("sink") {
+        crate::gst::gl_input_front::install(&sink, glupload, label);
+    }
 }

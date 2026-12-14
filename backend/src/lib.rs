@@ -12,9 +12,12 @@ use axum::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tower_http::classify::{
+    ClassifiedResponse, ClassifyResponse, MakeClassifier, NeverClassifyEos, ServerErrorsAsFailures,
+    ServerErrorsFailureClass,
+};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
-use tower_sessions::{cookie::time::Duration, Expiry, MemoryStore, SessionManagerLayer};
 use utoipa_swagger_ui::SwaggerUi;
 
 pub mod affinity_manager;
@@ -22,30 +25,43 @@ pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod blocks;
+pub mod capabilities;
+pub mod cef_flags;
+pub mod cef_media;
+pub mod cef_pages;
+pub mod cef_profiles;
 pub mod client_auth;
 pub mod config;
 pub mod discovery;
+pub(crate) mod event_logging;
 pub mod events;
 pub mod gpu;
 pub mod gst;
 pub mod gui;
 pub mod json_rejection;
 pub mod layout;
+pub mod macos_app_nap;
 pub mod mcp;
+pub mod media_download;
 pub mod network;
 pub mod openapi;
 pub mod osc;
 pub mod paths;
+pub mod ports;
 pub mod ptp_monitor;
+pub mod relay;
 pub mod rtsp_server;
 pub mod server_hardening;
 pub mod sharing;
+pub mod shutdown;
 pub mod state;
 pub mod stats;
+pub mod stinger;
 pub mod storage;
 pub mod system_clock;
 pub mod system_monitor;
 pub mod tams;
+pub mod thread_handle;
 pub mod thread_registry;
 pub mod tls;
 pub mod version;
@@ -72,7 +88,18 @@ pub async fn create_app_with_state_and_auth(
     state: AppState,
     auth_config: auth::AuthConfig,
 ) -> Router {
-    create_app_with_config(state, auth_config, Vec::new(), 0).await
+    create_app_with_config(
+        state,
+        auth_config,
+        Vec::new(),
+        0,
+        api::devtools::DevToolsState::new(api::devtools::DevToolsConfig {
+            debug_port: None,
+            tls: false,
+            full_devtools: false,
+        }),
+    )
+    .await
 }
 
 /// Create the Axum application router with a given state, auth configuration, and CORS origins.
@@ -86,12 +113,17 @@ pub async fn create_app_with_config(
     auth_config: auth::AuthConfig,
     cors_allowed_origins: Vec<String>,
     port: u16,
+    devtools: api::devtools::DevToolsState,
 ) -> Router {
     // Note: GStreamer is already initialized in main.rs before this is called.
     // DO NOT call gst::init() here - it can corrupt internal state if pipelines
     // are already running (e.g., during auto-restart at startup).
 
     let auth_config = Arc::new(auth_config);
+
+    // Remote control links end as soon as the block they were minted for
+    // stops allowing them.
+    devtools.watch_flows(state.clone());
 
     if auth_config.enabled {
         tracing::info!("Authentication enabled");
@@ -105,19 +137,32 @@ pub async fn create_app_with_config(
         tracing::warn!("Authentication disabled - all endpoints are public!");
     }
 
-    // Create session store (in-memory, sessions lost on restart)
-    // Cookie name includes the port so multiple instances on the same host don't collide
-    let session_store = MemoryStore::default();
-    let session_layer = SessionManagerLayer::new(session_store)
-        .with_name(format!("strom_session_{}", port))
-        .with_expiry(Expiry::OnInactivity(Duration::hours(24)))
-        .with_secure(false)
-        .with_always_save(true);
+    // The login cookie is signed, not stored, so a login survives a restart
+    let session_cookie = Arc::new(auth::SessionCookie::new(port, &auth_config));
 
     // Build protected API router (requires authentication)
     let protected_api_router = Router::new()
         .route("/flows", get(api::flows::list_flows))
         .route("/flows", post(api::flows::create_flow))
+        .route("/ports", get(api::ports::get_pool))
+        .route("/ports/reservations", get(api::ports::list_reservations))
+        .route("/ports/reservations", post(api::ports::create_reservation))
+        .route(
+            "/ports/reservations/{id}",
+            get(api::ports::get_reservation).delete(api::ports::delete_reservation),
+        )
+        .route(
+            "/ports/reservations/{id}/renew",
+            post(api::ports::renew_reservation),
+        )
+        .route(
+            "/ports/reservations/{id}/assign",
+            post(api::ports::assign_ports),
+        )
+        .route(
+            "/ports/reservations/{id}/assign/{flow_id}",
+            delete(api::ports::unassign_ports),
+        )
         .route("/flows/{id}", get(api::flows::get_flow))
         .route("/flows/{id}", post(api::flows::update_flow))
         .route("/flows/{id}", put(api::flows::update_flow_put))
@@ -136,6 +181,10 @@ pub async fn create_app_with_config(
         .route(
             "/flows/{id}/properties",
             patch(api::flows::update_flow_properties),
+        )
+        .route(
+            "/flows/{id}/source-offsets",
+            get(api::replay::get_source_offsets).patch(api::replay::patch_source_offsets),
         )
         .route(
             "/flows/{id}/webrtc-stats",
@@ -199,6 +248,34 @@ pub async fn create_app_with_config(
             post(api::flows::toggle_dsk),
         )
         .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger",
+            get(api::stinger::get_stinger_state),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger/cue",
+            post(api::stinger::cue_stinger),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger/reload",
+            post(api::stinger::reload_stinger),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger/take",
+            post(api::stinger::take_stinger),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger/clips",
+            post(api::stinger::add_stinger_clip),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger/clips/{index}",
+            put(api::stinger::set_stinger_clip_settings).delete(api::stinger::remove_stinger_clip),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/stinger/examples",
+            post(api::stinger::write_stinger_examples),
+        )
+        .route(
             "/flows/{flow_id}/blocks/{block_id}/ftb",
             post(api::flows::fade_to_black),
         )
@@ -209,6 +286,14 @@ pub async fn create_app_with_config(
         .route(
             "/flows/{flow_id}/blocks/{block_id}/multiview-endpoint",
             get(api::vision_mixer_page::get_multiview_endpoint),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/pgm-endpoint",
+            get(api::vision_mixer_page::get_pgm_endpoint),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/whep-endpoint",
+            get(api::whep_endpoint::get_whep_endpoint),
         )
         .route(
             "/flows/{flow_id}/blocks/{block_id}/animate",
@@ -244,6 +329,7 @@ pub async fn create_app_with_config(
             axum::routing::delete(api::blocks::delete_block),
         )
         .route("/version", get(api::version::get_version))
+        .route("/capabilities", get(api::capabilities::get_capabilities))
         .route("/system/clock", get(api::system_clock::get_system_clock))
         .route("/ws", get(api::websocket::websocket_handler))
         // gst-launch-1.0 import/export
@@ -292,6 +378,12 @@ pub async fn create_app_with_config(
             "/media/upload",
             post(api::media::upload_files).layer(DefaultBodyLimit::max(500 * 1024 * 1024)), // 500MB limit
         )
+        .route("/media/download", post(api::media::download_url))
+        .route("/media/downloads", get(api::media::list_downloads))
+        .route(
+            "/media/downloads/{job_id}",
+            delete(api::media::cancel_download),
+        )
         .route("/media/rename", post(api::media::rename_media))
         .route("/media/file/{*path}", delete(api::media::delete_file))
         .route("/media/directory", post(api::media::create_directory))
@@ -320,6 +412,39 @@ pub async fn create_app_with_config(
             "/flows/{flow_id}/blocks/{block_id}/player/goto",
             post(api::mediaplayer::goto_file),
         )
+        // Remote control of the Chromium browsers behind HTML sources.
+        // Minting a link is authenticated; opening one is not, because the
+        // key in the link is itself the credential (see api::devtools).
+        .route("/devtools/targets", get(api::devtools::list_targets))
+        .route(
+            "/devtools/targets/{target_id}/link",
+            post(api::devtools::create_link),
+        )
+        .route(
+            "/flows/{flow_id}/blocks/{block_id}/devtools/link",
+            post(api::devtools::create_block_link),
+        )
+        .route("/devtools/links", get(api::devtools::list_links))
+        .route("/devtools/links", delete(api::devtools::revoke_all_links))
+        .route("/devtools/links/{id}", delete(api::devtools::revoke_link))
+        // Replay control per replay group: discovery, commands, state and
+        // diagnostics, REST and WS
+        .route("/replay", get(api::replay::replay_index))
+        .route("/replay/{flow_id}", get(api::replay::replay_flow_index))
+        .route("/replay/{flow_id}/{group}", get(api::replay::replay_group))
+        .route(
+            "/replay/{flow_id}/{group}/diagnostics",
+            get(api::replay::replay_diagnostics),
+        )
+        .route(
+            "/replay/{flow_id}/{group}/command",
+            post(api::replay::replay_command),
+        )
+        .route(
+            "/replay/{flow_id}/{group}/state",
+            get(api::replay::replay_state),
+        )
+        .route("/replay/{flow_id}/{group}/ws", get(api::replay::replay_ws))
         // Logging
         .route("/log-level", get(api::logging::get_log_level))
         .route("/log-level", put(api::logging::set_log_level))
@@ -354,11 +479,29 @@ pub async fn create_app_with_config(
         .route("/mcp", get(api::mcp::mcp_get))
         .route("/mcp", delete(api::mcp::mcp_delete));
 
+    // Remote control of HTML sources - outside /api, because the key in the
+    // path is the credential and the DevTools application resolves its own
+    // files relative to it.
+    let devtools_router = Router::new()
+        .route("/{key}", get(api::devtools::open_link))
+        .route("/{key}/ui/{*path}", get(api::devtools::proxy_ui))
+        .route("/{key}/ws", get(api::devtools::proxy_cdp))
+        .layer(Extension(devtools.clone()));
+
     // Player/ingest pages (HTML) - outside /api
     let player_router = Router::new()
         .route("/whep", get(api::whep_player::whep_player))
         .route("/whep-streams", get(api::whep_player::whep_streams_page))
         .route("/whip-ingest", get(api::whip_ingest::whip_ingest_page))
+        .route("/replay/{flow_id}/{group}", get(api::replay::replay_page))
+        .route(
+            "/replay-diagnostics/{flow_id}/{group}",
+            get(api::replay::replay_diagnostics_page),
+        )
+        .route(
+            "/replay-lab/{flow_id}/{group}",
+            get(api::replay::replay_lab_page),
+        )
         .route(
             "/vision-mixer/{flow_id}",
             get(api::vision_mixer_page::vision_mixer_page),
@@ -455,8 +598,10 @@ pub async fn create_app_with_config(
             get(|| async { serve_embedded_asset::<assets::WhipAssets>("whip.css", "text/css") }),
         );
 
-    // Create MCP session manager
+    // Create MCP session manager. Clients are not required to DELETE their
+    // session and generally do not, so the sweep is what reclaims them.
     let mcp_sessions = mcp::McpSessionManager::new();
+    mcp_sessions.start_cleanup_task();
 
     // Combine routers with auth config and MCP session manager extensions
     // The API router carries its own fallback so that unmatched /api/* paths get a
@@ -467,6 +612,7 @@ pub async fn create_app_with_config(
         .merge(protected_api_router)
         .fallback(api::not_found)
         .layer(Extension(auth_config.clone()))
+        .layer(Extension(devtools))
         .layer(Extension(mcp_sessions));
 
     // Build Swagger UI router behind authentication
@@ -480,11 +626,12 @@ pub async fn create_app_with_config(
         .route("/health", get(health))
         .merge(swagger_router)
         .nest("/api", api_router)
+        .nest("/devtools", devtools_router)
         .nest("/player", player_router)
         .nest("/whep", whep_router)
         .nest("/whip", whip_router)
         .nest("/static", static_router)
-        .layer(session_layer)
+        .layer(Extension(session_cookie))
         .layer({
             let cors = CorsLayer::new()
                 .allow_methods([
@@ -501,8 +648,19 @@ pub async fn create_app_with_config(
                     header::ACCEPT,
                     header::COOKIE,
                     HeaderName::from_static("mcp-session-id"),
+                    // A WHIP PATCH carries the session's ETag back in If-Match.
+                    header::IF_MATCH,
                 ])
-                .expose_headers([HeaderName::from_static("mcp-session-id")]);
+                // This list replaces any Access-Control-Expose-Headers a handler
+                // sets, so it must carry what the WHIP/WHEP proxies expose: a
+                // client on another origin needs Location to end its session.
+                .expose_headers([
+                    HeaderName::from_static("mcp-session-id"),
+                    header::LOCATION,
+                    header::LINK,
+                    HeaderName::from_static("accept-patch"),
+                    header::ETAG,
+                ]);
 
             // If no origins specified, allow any origin
             // Otherwise, restrict to the specified origins
@@ -517,7 +675,7 @@ pub async fn create_app_with_config(
             }
         })
         .layer(
-            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+            TraceLayer::new(HttpClassifier).make_span_with(|req: &axum::http::Request<_>| {
                 let peer = req
                     .extensions()
                     .get::<ConnectInfo<SocketAddr>>()
@@ -525,7 +683,7 @@ pub async fn create_app_with_config(
                 tracing::info_span!(
                     "http",
                     method = %req.method(),
-                    path = %req.uri().path(),
+                    path = %api::devtools::redact_path(req.uri().path()),
                     peer = %peer.map_or_else(|| "unknown".to_string(), |a| a.to_string()),
                 )
             }),
@@ -533,6 +691,50 @@ pub async fn create_app_with_config(
         .with_state(state)
         // Serve embedded frontend for all other routes
         .fallback(assets::serve_static)
+}
+
+/// Classifies HTTP responses for the trace layer like `ServerErrorsAsFailures`,
+/// except a 504 from a block thumbnail. That 504 means the tap has no fresh
+/// picture (a source that is down or not sending), a normal state that a polling
+/// client would otherwise log at ERROR once per poll. It is logged at DEBUG.
+#[derive(Clone, Copy)]
+struct HttpClassifier;
+
+impl MakeClassifier for HttpClassifier {
+    type Classifier = ResponseClassifier;
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn make_classifier<B>(&self, req: &axum::http::Request<B>) -> Self::Classifier {
+        let path = req.uri().path();
+        ResponseClassifier {
+            thumbnail: path.starts_with("/api/flows/") && path.ends_with("/thumbnail"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResponseClassifier {
+    thumbnail: bool,
+}
+
+impl ClassifyResponse for ResponseClassifier {
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn classify_response<B>(
+        self,
+        res: &axum::http::Response<B>,
+    ) -> ClassifiedResponse<Self::FailureClass, Self::ClassifyEos> {
+        if self.thumbnail && res.status() == axum::http::StatusCode::GATEWAY_TIMEOUT {
+            return ClassifiedResponse::Ready(Ok(()));
+        }
+        ServerErrorsAsFailures::new().classify_response(res)
+    }
+
+    fn classify_error<E: std::fmt::Display + 'static>(self, error: &E) -> Self::FailureClass {
+        ServerErrorsAsFailures::new().classify_error(error)
+    }
 }
 
 /// Health check endpoint.
@@ -556,5 +758,37 @@ fn serve_embedded_asset<T: rust_embed::RustEmbed>(
             .status(axum::http::StatusCode::NOT_FOUND)
             .body(axum::body::Body::from("Not found"))
             .unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{Request, Response, StatusCode};
+
+    fn is_failure(path: &str, status: StatusCode) -> bool {
+        let req = Request::get(path).body(()).unwrap();
+        let res = Response::builder().status(status).body(()).unwrap();
+        match HttpClassifier.make_classifier(&req).classify_response(&res) {
+            ClassifiedResponse::Ready(result) => result.is_err(),
+            ClassifiedResponse::RequiresEos(_) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn thumbnail_timeout_is_not_a_failure() {
+        let thumbnail = "/api/flows/f1/blocks/b1/thumbnail";
+        assert!(!is_failure(thumbnail, StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_failure(thumbnail, StatusCode::OK));
+        assert!(is_failure(thumbnail, StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_failure(
+            "/api/media/download",
+            StatusCode::GATEWAY_TIMEOUT
+        ));
+        assert!(is_failure("/api/flows/f1", StatusCode::GATEWAY_TIMEOUT));
+        assert!(is_failure(
+            "/api/media/file/clips/thumbnail",
+            StatusCode::GATEWAY_TIMEOUT
+        ));
     }
 }

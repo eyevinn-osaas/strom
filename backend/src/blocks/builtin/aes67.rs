@@ -40,22 +40,27 @@ fn dscp_enum_values() -> Vec<EnumValue> {
         EnumValue {
             value: "0x2E".to_string(),
             label: Some("EF (0x2E) - Expedited Forwarding".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "0x22".to_string(),
             label: Some("AF41 (0x22) - Multimedia Streaming".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "0x1A".to_string(),
             label: Some("AF31 (0x1A) - Multimedia Conferencing".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "0x00".to_string(),
             label: Some("Best Effort (0x00)".to_string()),
+            visible_when: None,
         },
         EnumValue {
             value: "disabled".to_string(),
             label: Some("Disabled".to_string()),
+            visible_when: None,
         },
     ]
 }
@@ -425,6 +430,27 @@ impl BlockBuilder for AES67InputBuilder {
                     .map_err(|e| BlockBuildError::ElementCreation(format!("identity: {}", e)))?
             };
 
+            // audiobuffersplit pushes a whole output buffer at once from the
+            // jitterbuffer's streaming thread. Without a thread boundary right
+            // after it, a downstream that blocks (an encoder, a syncing sink)
+            // stalls the receive path, buffers go missing before the split, and
+            // every gap makes it resync: audible clicks on every output.
+            let split_queue = audiobuffersplit
+                .factory()
+                .is_some_and(|f| f.name() == "audiobuffersplit")
+                .then(|| {
+                    let queue_id = format!("{}:audiobuffersplit_queue", instance_id);
+                    gst::ElementFactory::make("queue")
+                        .name(&queue_id)
+                        .build()
+                        .map(|queue| (queue_id, queue))
+                        .map_err(|e| BlockBuildError::ElementCreation(format!("queue: {}", e)))
+                })
+                .transpose()?;
+            let split_out_id = split_queue
+                .as_ref()
+                .map_or_else(|| buffersplit_id.clone(), |(id, _)| id.clone());
+
             let audioconvert = gst::ElementFactory::make("audioconvert")
                 .name(&audioconvert_id)
                 .build()
@@ -493,41 +519,51 @@ impl BlockBuilder for AES67InputBuilder {
                 }
             });
 
+            let mut elements = vec![
+                (filesrc_id.clone(), filesrc),
+                (sdpdemux_id.clone(), sdpdemux),
+                (decodebin_id.clone(), decodebin),
+                (capssetter_id.clone(), capssetter),
+                (buffersplit_id.clone(), audiobuffersplit),
+            ];
+            let mut internal_links = vec![
+                (
+                    ElementPadRef::pad(&filesrc_id, "src"),
+                    ElementPadRef::pad(&sdpdemux_id, "sink"),
+                ),
+                // sdpdemux:stream_0 -> decodebin:sink (dynamic pad - pipeline builder handles)
+                (
+                    ElementPadRef::pad(&sdpdemux_id, "stream_0"),
+                    ElementPadRef::pad(&decodebin_id, "sink"),
+                ),
+                // decodebin -> capssetter is dynamic (handled by pad-added above)
+                // capssetter -> audiobuffersplit [-> queue] (or identity) -> audioconvert -> audioresample
+                (
+                    ElementPadRef::pad(&capssetter_id, "src"),
+                    ElementPadRef::pad(&buffersplit_id, "sink"),
+                ),
+            ];
+            if let Some((queue_id, queue)) = split_queue {
+                internal_links.push((
+                    ElementPadRef::pad(&buffersplit_id, "src"),
+                    ElementPadRef::pad(&queue_id, "sink"),
+                ));
+                elements.push((queue_id, queue));
+            }
+            elements.push((audioconvert_id.clone(), audioconvert));
+            elements.push((audioresample_id.clone(), audioresample));
+            internal_links.push((
+                ElementPadRef::pad(&split_out_id, "src"),
+                ElementPadRef::pad(&audioconvert_id, "sink"),
+            ));
+            internal_links.push((
+                ElementPadRef::pad(&audioconvert_id, "src"),
+                ElementPadRef::pad(&audioresample_id, "sink"),
+            ));
+
             Ok(BlockBuildResult {
-                elements: vec![
-                    (filesrc_id.clone(), filesrc),
-                    (sdpdemux_id.clone(), sdpdemux),
-                    (decodebin_id.clone(), decodebin),
-                    (capssetter_id.clone(), capssetter),
-                    (buffersplit_id.clone(), audiobuffersplit),
-                    (audioconvert_id.clone(), audioconvert),
-                    (audioresample_id.clone(), audioresample),
-                ],
-                internal_links: vec![
-                    (
-                        ElementPadRef::pad(&filesrc_id, "src"),
-                        ElementPadRef::pad(&sdpdemux_id, "sink"),
-                    ),
-                    // sdpdemux:stream_0 -> decodebin:sink (dynamic pad - pipeline builder handles)
-                    (
-                        ElementPadRef::pad(&sdpdemux_id, "stream_0"),
-                        ElementPadRef::pad(&decodebin_id, "sink"),
-                    ),
-                    // decodebin -> capssetter is dynamic (handled by pad-added above)
-                    // capssetter -> audiobuffersplit (or identity) -> audioconvert -> audioresample
-                    (
-                        ElementPadRef::pad(&capssetter_id, "src"),
-                        ElementPadRef::pad(&buffersplit_id, "sink"),
-                    ),
-                    (
-                        ElementPadRef::pad(&buffersplit_id, "src"),
-                        ElementPadRef::pad(&audioconvert_id, "sink"),
-                    ),
-                    (
-                        ElementPadRef::pad(&audioconvert_id, "src"),
-                        ElementPadRef::pad(&audioresample_id, "sink"),
-                    ),
-                ],
+                elements,
+                internal_links,
                 bus_message_handler: None,
                 pad_properties: HashMap::new(),
             })
@@ -547,6 +583,37 @@ impl BlockBuilder for AES67InputBuilder {
             })
         }
     }
+}
+
+/// Largest RTP payload an AES67 packet may carry: 1500 MTU - 20 IP - 8 UDP -
+/// 12 RTP - ~20 safety margin.
+const MAX_RTP_PAYLOAD_BYTES: i64 = 1440;
+
+/// Reject a ptime that makes one RTP packet larger than the Ethernet MTU allows.
+///
+/// Payload size = framecount x channels x bytes_per_sample, where
+/// framecount = ptime_ms x sample_rate / 1000.
+fn check_rtp_payload_size(
+    channels: i64,
+    bit_depth: i64,
+    sample_rate: i64,
+    ptime_ms: f64,
+) -> Result<(), BlockBuildError> {
+    let bytes_per_sample = bit_depth / 8;
+    let framecount = (ptime_ms * sample_rate as f64 / 1000.0).round() as i64;
+    let payload_size = framecount * channels * bytes_per_sample;
+
+    if payload_size > MAX_RTP_PAYLOAD_BYTES {
+        let max_framecount = MAX_RTP_PAYLOAD_BYTES / (channels * bytes_per_sample);
+        let max_ptime_ms = max_framecount as f64 * 1000.0 / sample_rate as f64;
+        return Err(BlockBuildError::InvalidConfiguration(format!(
+            "RTP packet too large: {} bytes (max {}). With {} channels at {}-bit, \
+             ptime {}ms produces {} samples/packet. Maximum ptime for this configuration is {:.3}ms.",
+            payload_size, MAX_RTP_PAYLOAD_BYTES, channels, bit_depth,
+            ptime_ms, framecount, max_ptime_ms
+        )));
+    }
+    Ok(())
 }
 
 /// AES67 Output block builder.
@@ -689,25 +756,7 @@ impl BlockBuilder for AES67OutputBuilder {
             );
         }
 
-        // Validate packet size fits within AES67/Ethernet MTU constraints
-        // RTP payload must fit in ~1440 bytes (1500 MTU - 20 IP - 8 UDP - 12 RTP - ~20 safety margin)
-        // Payload size = framecount × channels × bytes_per_sample
-        // framecount = ptime_ms × sample_rate / 1000
-        const MAX_RTP_PAYLOAD_BYTES: i64 = 1440;
-        let bytes_per_sample = bit_depth / 8;
-        let framecount = (ptime_ms * sample_rate as f64 / 1000.0).round() as i64;
-        let payload_size = framecount * channels * bytes_per_sample;
-
-        if payload_size > MAX_RTP_PAYLOAD_BYTES {
-            let max_framecount = MAX_RTP_PAYLOAD_BYTES / (channels * bytes_per_sample);
-            let max_ptime_ms = max_framecount as f64 * 1000.0 / sample_rate as f64;
-            return Err(BlockBuildError::InvalidConfiguration(format!(
-                "RTP packet too large: {} bytes (max {}). With {} channels at {}-bit, \
-                 ptime {}ms produces {} samples/packet. Maximum ptime for this configuration is {:.3}ms.",
-                payload_size, MAX_RTP_PAYLOAD_BYTES, channels, bit_depth,
-                ptime_ms, framecount, max_ptime_ms
-            )));
-        }
+        check_rtp_payload_size(channels, bit_depth, sample_rate, ptime_ms)?;
 
         // Create namespaced element IDs
         let audioconvert_id = format!("{}:audioconvert", instance_id);
@@ -859,6 +908,7 @@ fn aes67_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "decode".to_string(),
@@ -874,6 +924,7 @@ fn aes67_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "latency_ms".to_string(),
@@ -888,6 +939,7 @@ fn aes67_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "timeout_ms".to_string(),
@@ -902,6 +954,7 @@ fn aes67_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "interface".to_string(),
@@ -916,6 +969,7 @@ fn aes67_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "buffer_duration_ms".to_string(),
@@ -930,6 +984,7 @@ fn aes67_input_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {
@@ -976,6 +1031,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "bit_depth".to_string(),
@@ -983,8 +1039,8 @@ fn aes67_output_definition() -> BlockDefinition {
                 description: "Audio sample bit depth (16 or 24 bit PCM)".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
-                        EnumValue { value: "16".to_string(), label: Some("16-bit".to_string()) },
-                        EnumValue { value: "24".to_string(), label: Some("24-bit".to_string()) },
+                        EnumValue { value: "16".to_string(), label: Some("16-bit".to_string()), visible_when: None },
+                        EnumValue { value: "24".to_string(), label: Some("24-bit".to_string()), visible_when: None },
                     ],
                 },
                 default_value: Some(PropertyValue::String("24".to_string())),
@@ -995,6 +1051,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "sample_rate".to_string(),
@@ -1002,13 +1059,13 @@ fn aes67_output_definition() -> BlockDefinition {
                 description: "Audio sample rate in Hz".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
-                        EnumValue { value: "32000".to_string(), label: Some("32 kHz".to_string()) },
-                        EnumValue { value: "44100".to_string(), label: Some("44.1 kHz".to_string()) },
-                        EnumValue { value: "48000".to_string(), label: Some("48 kHz".to_string()) },
-                        EnumValue { value: "88200".to_string(), label: Some("88.2 kHz".to_string()) },
-                        EnumValue { value: "96000".to_string(), label: Some("96 kHz".to_string()) },
-                        EnumValue { value: "176400".to_string(), label: Some("176.4 kHz".to_string()) },
-                        EnumValue { value: "192000".to_string(), label: Some("192 kHz".to_string()) },
+                        EnumValue { value: "32000".to_string(), label: Some("32 kHz".to_string()), visible_when: None },
+                        EnumValue { value: "44100".to_string(), label: Some("44.1 kHz".to_string()), visible_when: None },
+                        EnumValue { value: "48000".to_string(), label: Some("48 kHz".to_string()), visible_when: None },
+                        EnumValue { value: "88200".to_string(), label: Some("88.2 kHz".to_string()), visible_when: None },
+                        EnumValue { value: "96000".to_string(), label: Some("96 kHz".to_string()), visible_when: None },
+                        EnumValue { value: "176400".to_string(), label: Some("176.4 kHz".to_string()), visible_when: None },
+                        EnumValue { value: "192000".to_string(), label: Some("192 kHz".to_string()), visible_when: None },
                     ],
                 },
                 default_value: Some(PropertyValue::String("48000".to_string())),
@@ -1019,6 +1076,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "channels".to_string(),
@@ -1033,6 +1091,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "ptime".to_string(),
@@ -1040,10 +1099,10 @@ fn aes67_output_definition() -> BlockDefinition {
                 description: "RTP packet duration in milliseconds".to_string(),
                 property_type: PropertyType::Enum {
                     values: vec![
-                        EnumValue { value: "0.125".to_string(), label: Some("0.125 ms".to_string()) },
-                        EnumValue { value: "0.25".to_string(), label: Some("0.25 ms".to_string()) },
-                        EnumValue { value: "1.0".to_string(), label: Some("1.0 ms".to_string()) },
-                        EnumValue { value: "4.0".to_string(), label: Some("4.0 ms".to_string()) },
+                        EnumValue { value: "0.125".to_string(), label: Some("0.125 ms".to_string()), visible_when: None },
+                        EnumValue { value: "0.25".to_string(), label: Some("0.25 ms".to_string()), visible_when: None },
+                        EnumValue { value: "1.0".to_string(), label: Some("1.0 ms".to_string()), visible_when: None },
+                        EnumValue { value: "4.0".to_string(), label: Some("4.0 ms".to_string()), visible_when: None },
                     ],
                 },
                 default_value: Some(PropertyValue::String("1.0".to_string())),
@@ -1054,6 +1113,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "payload_type".to_string(),
@@ -1068,6 +1128,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "host".to_string(),
@@ -1082,6 +1143,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "port".to_string(),
@@ -1096,6 +1158,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "source_port".to_string(),
@@ -1110,6 +1173,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "interface".to_string(),
@@ -1124,6 +1188,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "ttl".to_string(),
@@ -1138,6 +1203,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "qos_dscp".to_string(),
@@ -1154,6 +1220,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
             ExposedProperty {
                 name: "ravenna_extensions".to_string(),
@@ -1168,6 +1235,7 @@ fn aes67_output_definition() -> BlockDefinition {
                 },
                 live: false,
                 persist: None,
+                visible_when: None,
             },
         ],
         external_pads: ExternalPads {
@@ -1255,47 +1323,60 @@ mod tests {
         assert_eq!(parse_dscp_value(""), -1);
     }
 
-    /// Helper to calculate max ptime for given configuration
-    fn max_ptime_ms(channels: i64, bit_depth: i64, sample_rate: i64) -> f64 {
-        const MAX_RTP_PAYLOAD_BYTES: i64 = 1440;
-        let bytes_per_sample = bit_depth / 8;
-        let max_framecount = MAX_RTP_PAYLOAD_BYTES / (channels * bytes_per_sample);
-        max_framecount as f64 * 1000.0 / sample_rate as f64
+    /// Table of (channels, bit_depth, ptime_ms, fits) at 48 kHz, on both sides
+    /// of the 1440-byte payload limit.
+    #[test]
+    fn test_rtp_payload_size_limit() {
+        let cases: &[(i64, i64, f64, bool)] = &[
+            // 2ch 24-bit: 240 frames x 6 bytes = 1440, exactly at the limit
+            (2, 24, 5.0, true),
+            (2, 24, 1.0, true),
+            // 8ch 24-bit: 1ms = 48 x 24 = 1152 fits, 2ms = 2304 does not
+            (8, 24, 1.0, true),
+            (8, 24, 2.0, false),
+            // 16ch 24-bit: 0.5ms = 24 x 48 = 1152 fits, 1ms = 2304 does not
+            (16, 24, 0.5, true),
+            (16, 24, 1.0, false),
+            // 64ch 24-bit: 0.125ms = 6 x 192 = 1152 fits, 0.25ms = 2304 does not
+            (64, 24, 0.125, true),
+            (64, 24, 0.25, false),
+            // 64ch 16-bit: 0.125ms = 6 x 128 = 768 fits where 24-bit 0.25ms did not;
+            // 0.25ms = 12 x 128 = 1536 still does not
+            (64, 16, 0.125, true),
+            (64, 16, 0.25, false),
+        ];
+        for &(channels, bit_depth, ptime, fits) in cases {
+            let result = check_rtp_payload_size(channels, bit_depth, 48000, ptime);
+            match (fits, result) {
+                (true, Ok(())) => {}
+                (false, Err(BlockBuildError::InvalidConfiguration(msg))) => {
+                    assert!(msg.contains("RTP packet too large"), "{}", msg)
+                }
+                (fits, other) => panic!(
+                    "{}ch {}-bit {}ms: expected fits={}, got {:?}",
+                    channels, bit_depth, ptime, fits, other
+                ),
+            }
+        }
     }
 
+    /// The builder must run the payload-size check: 8 channels at 2ms is
+    /// rejected before any element is created.
     #[test]
-    fn test_aes67_packet_size_limits() {
-        // 2 channels, 24-bit, 48kHz: max = 1440 / (2*3) = 240 samples = 5ms
-        assert!(max_ptime_ms(2, 24, 48000) >= 5.0);
+    fn test_aes67_output_build_rejects_oversized_packet() {
+        let _ = gst::init();
+        let mut properties = HashMap::new();
+        properties.insert("channels".to_string(), PropertyValue::Int(8));
+        properties.insert("ptime".to_string(), PropertyValue::Float(2.0));
+        let ctx = BlockBuildContext::new(Vec::new(), "all".to_string());
 
-        // 8 channels, 24-bit, 48kHz: max = 1440 / (8*3) = 60 samples = 1.25ms
-        let max_8ch = max_ptime_ms(8, 24, 48000);
-        assert!(max_8ch >= 1.0, "8ch should allow at least 1ms ptime");
-        assert!(max_8ch < 2.0, "8ch should not allow 2ms ptime");
-
-        // 16 channels, 24-bit, 48kHz: max = 1440 / (16*3) = 30 samples = 0.625ms
-        let max_16ch = max_ptime_ms(16, 24, 48000);
-        assert!(max_16ch >= 0.5, "16ch should allow at least 0.5ms ptime");
-        assert!(max_16ch < 1.0, "16ch should not allow 1ms ptime");
-
-        // 64 channels, 24-bit, 48kHz: max = 1440 / (64*3) = 7 samples = 0.146ms
-        let max_64ch = max_ptime_ms(64, 24, 48000);
-        assert!(
-            max_64ch >= 0.125,
-            "64ch should allow at least 0.125ms ptime"
-        );
-        assert!(max_64ch < 0.25, "64ch should not allow 0.25ms ptime");
-    }
-
-    #[test]
-    fn test_aes67_packet_size_16bit() {
-        // 16-bit allows more channels per packet
-        // 64 channels, 16-bit, 48kHz: max = 1440 / (64*2) = 11 samples = 0.229ms
-        let max_64ch_16bit = max_ptime_ms(64, 16, 48000);
-        assert!(
-            max_64ch_16bit > max_ptime_ms(64, 24, 48000),
-            "16-bit should allow longer ptime than 24-bit"
-        );
+        match AES67OutputBuilder.build("aes67-out-test", &properties, &ctx) {
+            Err(BlockBuildError::InvalidConfiguration(msg)) => {
+                assert!(msg.contains("RTP packet too large"), "{}", msg)
+            }
+            Err(other) => panic!("rejected by the wrong check: {:?}", other),
+            Ok(_) => panic!("8ch at 2ms was accepted"),
+        }
     }
 
     /// The builder must reject an RTP payload type outside the 7-bit range

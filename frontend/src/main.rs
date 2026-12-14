@@ -9,8 +9,10 @@
 mod api;
 mod app;
 mod audioanalyzer;
+mod audioprocessor;
 mod audiorouter;
 mod buffer_age;
+mod capabilities;
 mod clipboard;
 mod clocks;
 mod compositor_editor;
@@ -23,6 +25,8 @@ mod links;
 mod list_navigator;
 mod loudness;
 mod media;
+#[cfg(target_arch = "wasm32")]
+mod media_upload;
 mod mediaplayer;
 mod meter;
 mod mixer;
@@ -32,6 +36,9 @@ mod ptp_monitor;
 mod qos_monitor;
 mod qr;
 mod spectrum;
+mod srt_editor;
+mod srt_reachability;
+mod srt_relay;
 mod srt_stats;
 mod state;
 mod system_monitor;
@@ -144,7 +151,7 @@ fn main() {
                 web_options,
                 Box::new(move |cc| {
                     // Force dark theme immediately before app creation
-                    cc.egui_ctx.set_visuals(egui::Visuals::dark());
+                    cc.egui_ctx.set_visuals(themes::egui_dark());
                     // Create app with the parsed mode
                     Ok(Box::new(StromApp::new_with_mode(cc, app_mode)))
                 }),
@@ -169,6 +176,13 @@ fn main() -> eframe::Result<()> {
         .init();
 
     tracing::info!("Starting Strom frontend in native mode");
+
+    // The app spawns tokio tasks (e.g. the WebSocket client in ws.rs) that need
+    // an active reactor. Embedded in the backend, its tokio runtime already
+    // provides one; this standalone binary must create and enter its own,
+    // kept alive for the process lifetime.
+    let runtime = tokio::runtime::Runtime::new().expect("failed to create Tokio runtime");
+    let _runtime_guard = runtime.enter();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 720.0])

@@ -101,12 +101,16 @@ pub struct UpdatePropertyRequest {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "validation", derive(garde::Validate))]
 pub struct TriggerTransitionRequest {
-    /// Index of the currently active input (0-based)
+    /// Index of the currently active input (0-based). Required, except for a
+    /// "stinger", which always takes the vision mixer's PGM to its PVW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "validation", garde(skip))]
-    pub from_input: usize,
-    /// Index of the input to transition to (0-based)
+    pub from_input: Option<usize>,
+    /// Index of the input to transition to (0-based). Required, except for a
+    /// "stinger".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "validation", garde(skip))]
-    pub to_input: usize,
+    pub to_input: Option<usize>,
     /// Type of transition: "cut", "fade", "slide_left", "slide_right", "slide_up", "slide_down"
     #[serde(default = "default_transition_type")]
     #[cfg_attr(feature = "validation", garde(length(min = 1, max = 50)))]
@@ -115,6 +119,12 @@ pub struct TriggerTransitionRequest {
     #[serde(default = "default_transition_duration")]
     #[cfg_attr(feature = "validation", garde(range(max = 60000)))]
     pub duration_ms: u64,
+    /// Stinger only (`transition_type` "stinger"): playlist index of the clip
+    /// to play on the stinger source. Defaults to the cued clip. A stinger's
+    /// length is the clip's, so `duration_ms` is ignored for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "validation", garde(skip))]
+    pub stinger_clip: Option<usize>,
 }
 
 fn default_transition_type() -> String {
@@ -139,7 +149,10 @@ pub struct TransitionResponse {
     pub transition_type: String,
     /// The transition type that was actually executed. Differs from
     /// `transition_type` when the engine downgraded the request — e.g.
-    /// Slide/Push across heterogeneous PiP/input sources downgrades to "fade".
+    /// Slide/Push across heterogeneous PiP/input sources downgrades to "fade" —
+    /// and reads "morph" when a PiP-aware take moved or re-cropped a source
+    /// present on both sides instead of dissolving it. "morph" is a report
+    /// only, not an accepted request type.
     pub actual_transition_type: String,
     /// Duration of the transition in milliseconds
     pub duration_ms: u64,
@@ -1297,6 +1310,16 @@ pub struct VisionMixerState {
     /// Current master (PGM) video effect.
     #[serde(default)]
     pub master_effect: crate::effects::VideoEffect,
+    /// Milliseconds since each input last delivered a frame to the mixer
+    /// (length = configured `num_inputs`). `None` for an input that has never
+    /// delivered one. A value that keeps growing marks a frozen input: the
+    /// compositor repeats its last frame, so a source that stopped looks the
+    /// same on air as one that is motionless. It measures arrival, not display:
+    /// an input whose timestamps jump backwards freezes on air for the length
+    /// of the jump while its age stays low. Every input ageing together means
+    /// the mixer's output stalled, not that every source stopped.
+    #[serde(default)]
+    pub input_media_age_ms: Vec<Option<u64>>,
 }
 
 /// Request to set the multiview overlay alpha on a vision mixer block.
@@ -1351,10 +1374,16 @@ pub struct FadeToBlackResponse {
     pub active: bool,
 }
 
-/// Response for a vision mixer multiview endpoint query.
+/// Response for a query for the WHEP endpoint fed by a block output (e.g. a
+/// vision mixer's `pgm-endpoint` and `multiview-endpoint`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct MultiviewEndpointResponse {
-    /// WHEP endpoint path (e.g. "/whep/my-endpoint"), empty if not connected.
+pub struct WhepEndpointResponse {
+    /// WHEP endpoint path (e.g. "/whep/my-endpoint"), empty if not connected
+    /// or not started yet.
     pub endpoint: String,
 }
+
+/// Former name of [`WhepEndpointResponse`], kept for existing clients. The
+/// JSON shape is the same.
+pub type MultiviewEndpointResponse = WhepEndpointResponse;

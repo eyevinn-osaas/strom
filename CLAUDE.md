@@ -2,12 +2,20 @@
 - **Frontend** (`strom-frontend`): egui-based GUI that compiles to both native and WASM
 - **Backend** (`strom-backend`): Axum server that can run the native GUI and serve the embedded WASM version
 
+## Lessons Belong in the Repo
+- When a bug, a review or a design discussion teaches something future work on Strom needs (a design that failed, a fix of the wrong kind, a step that let a bug through), write it down in this repo, in the same PR as the fix. Block rules go in `docs/BLOCK_GUIDELINES.md`, everything else here. The PR template's "Lesson" section asks for it.
+- Do not keep project lessons in an agent's local memory. Local memory is read by one agent on one machine; other contributors, other sessions and the CI agents never see it. It is only for what is personal or local: someone's working preferences, their machines, hosts and ports. Before saving a lesson there, ask whether anyone else working on Strom would need it. If so, propose a rule here instead and tell the user.
+- A rule states the decision, why (link the PR or issue that taught it), and how it is checked. Prefer a check nobody can forget, a guard test or a repo setting, over prose. Keep prose for judgement calls.
+- This file is read in every session, and each rule dilutes the others. Add a rule only when the lesson will come back; a one-off belongs in the PR body.
+- When a rule turns out wrong or too broad, change it here. Do not carve out the exception in local memory, and do not leave code that contradicts a rule: fix the code or fix the rule.
+
 ## Language
 - All code, comments, commit messages, PR titles, PR descriptions, and documentation must be in English
 
 ## Security
 - Always anonymize sensitive data (IP addresses, hostnames, credentials, internal server names) before including in commits, PRs, or documentation
 - Use `example.com`, `192.0.2.x`, or placeholder values instead of real infrastructure data
+- Never log, or show unasked in the GUI, a URI that can carry a secret as it is. SRT URIs go through `strom_types::srt_relay::redact_srt_uri` (logs) or `mask_srt_uri` / `strip_srt_uri_secrets` (GUI); RTMP locations through the RTMP block's `redact_location`. The SRT blocks once logged the relay passphrase at info level (SRT relay review on `feat/srt-relay`).
 
 ## Code Style
 - Do not add emojis to log macros (`info!`, `debug!`, `trace!`, `warn!`, `error!`)
@@ -28,13 +36,25 @@
 - The regression test `pipeline_lifecycle_test.rs` catches these leaks — it must always pass.
 - `stop_flow()` in `state.rs` logs `ERROR` at runtime if a pipeline survives after drop — treat these as P0 bugs.
 
+## GStreamer Versions
+- **Target: GStreamer 1.28.** The Docker images ship it, and CI runs the full test suite on it on every platform (Linux, macOS, Windows).
+- **Floor: GStreamer 1.22** (Debian 12 bookworm). CI builds Strom and runs a smoke test on it. The gstreamer-rs crates are built with the `v1_22` feature, which keeps newer API out at compile time.
+- Code that needs API or behaviour newer than the floor checks the runtime GStreamer version and degrades or fails with a message that names the version it needs. Do not raise the `v1_*` feature for one block.
+- Moving the target or the floor needs a stated reason in its own issue: a fix or feature we need, a supported distro going end of life. "A newer version exists" is not a reason. A change of either touches CI, the Docker images, `install.sh`, the Windows installer scripts, the `v1_*` Cargo features, the startup version warning, and the docs that name the versions. Move them together.
+- A test that fails only on an old GStreamer because of an upstream bug fixed in the target is not a reason to raise the floor. Keep it out of the floor smoke set, and name the upstream fix.
+
+## Upstream Findings
+- When you find a bug or odd behaviour in GStreamer, a plugin, or another dependency (libsoup, nvcodec, ...), add an entry to `docs/UPSTREAM_NOTES.md` in the same PR that finds or works around it. It is data collection for whoever reports or fixes it upstream, not a commitment to do so.
+- Fill in the fields the file lists: versions and platform, symptom, a simple repro, a hint at the cause, tests, upstream status, and links to the Strom issue or PR. Mark what is measured and what is a guess.
+- Do not keep a Strom issue open only to remember an upstream problem. Move it to the file and close the issue.
+
 ## GStreamer Queues
 - Leave `queue`, `queue2`, and `multiqueue` elements with default property values unless there is a documented latency requirement that justifies overriding them.
 
-## GStreamer Memory Formats
-- A block emits the memory type it naturally produces (system, GL, CUDA, ...). The **consuming** block adapts its own input. A producer does not know its consumer, so any producer-side download is wrong for half the graph and costs a GPU round trip per frame in the other half.
-- Adapt at build time where the input is known (`glupload` on a GL consumer's inputs). Where it depends on what `decodebin` autoplugged upstream, decide from the negotiated caps — `gst::gl_bridge` does this for GL memory.
-- Beware sinks that advertise GPU memory features they cannot actually process: `whepserversink` accepts `video/x-raw(memory:GLMemory)` and then fails encoder discovery. A successful link is not proof the consumer can use the frames.
+## Block Guidelines
+@docs/BLOCK_GUIDELINES.md
+
+The block contract (what a block emits and accepts, memory formats, output block inputs) lives in that file, shared with human contributors. Follow it for every block change.
 
 ## Code Organization
 - When working in or near a file that exceeds 1500 lines, proactively suggest splitting it into focused sub-modules (following the pattern used for `pipeline.rs` and `app.rs`)
@@ -48,25 +68,34 @@
 - Operator/usage guides (how to *use* a feature) may stay top-level, but carry the disclaimer: "Code is the source of truth — this may have drifted; read the code for the current implementation." Do not cite file paths in disclaimers (paths drift too) — just say "read the code".
 - Doc filenames in `docs/` use `UPPER_SNAKE_CASE` (e.g. `DOCKER_GPU_SETUP.md`). Leave `README.md` and `.github/ISSUE_TEMPLATE/*` lowercase (GitHub convention).
 - There is no committed roadmap. Ideas go in `docs/FEATURE_SUGGESTIONS.md` (an unordered "not a roadmap" list) or as GitHub Issues/Discussions.
-- Strom is authored by Claude Code (AI), not hand-written by humans. We welcome feature requests, ideas, and (ideally AI-written) PRs.
+- Strom is authored by Claude Code (AI), not hand-written by humans. We welcome issues, feature requests and ideas, and prefer a good issue (what is broken, a proposed direction, a test case) over a PR.
 
 ## Shared Types (`strom-types`)
 - Before defining a new struct, enum, constant, or default value — always check if it already exists in `strom-types`. All new API-visible or shared types must be placed in `strom-types`, never directly in the backend. If you find a duplicate, move it to `strom-types`.
 - `strom-types` must not depend on the backend, GStreamer crates, or other internal crates — only pure utility crates such as `serde` and `uuid`.
 
+## Block IDs Are Only Unique Within a Flow
+- A block instance id is unique inside its flow, not across the instance. Flows created through the API keep the block ids the client sends, so two running flows can both have a block called `mixer`. Only the flow id is unique.
+- Never add a new key on the block id alone for anything global or shared across flows (registries, maps, caches, channel names). Key on the pair `(flow_id, block_id)`, as `MediaPlayerKey` and the vision mixer overlay registries do. State that lives inside one flow (a `PipelineManager`'s own maps) may use the block id.
+- If you find existing code keyed on the block id alone, check whether that state is global (shared across flows). If it is, propose a fix or an issue for it, with the failure: what a second flow with the same block id breaks.
+
 ## API Contract
 - Every new endpoint must have a `#[utoipa::path(...)]` annotation AND be registered in `openapi.rs`. Both are required — an annotation without registration does not appear in the schema.
-- After changes to API types or endpoints, run the snapshot test (`cargo test --test openapi_test`). If it fails, update `openapi.json` in the repo root intentionally — do not silently let the schema drift.
+- After changes to API types or endpoints, run the snapshot test (`cargo test --test it openapi_test`). If it fails, update `openapi.json` in the repo root intentionally — do not silently let the schema drift.
 
 ## WebSocket Contract
 - Any type referenced by a new `StromEvent` variant must have a `ToSchema` annotation (`#[cfg_attr(feature = "openapi", derive(ToSchema))]`). If the variant introduces new inner types, those need `ToSchema` too.
-- Never modify an existing `StromEvent` variant (rename, change fields, remove) without treating it as an intentional breaking change.
+- Never modify an existing `StromEvent` variant (rename, change fields, remove) without treating it as an intentional breaking change. Breaking means breaking a released consumer. A variant that belongs to something new and unreleased has none: change it directly, say in the PR that the change is intentional, and do not add a parallel variant to keep an unused one stable (#1216).
 
 ## Tests
 - A regression test must exercise the code it guards — it has to call the changed module, not rebuild equivalent behaviour inline. A test that reconstructs a pipeline topology by hand documents a bug; it does not stop the bug returning.
 - A regression test must fail if the fix is reverted. If it hardcodes the fixed path (e.g. a `use_queues: true` flag with no failing counterpart), it is a demonstration, not a guard — say so in the PR body and explain why a real guard is not feasible.
-- A test that requires a GStreamer element must be able to run in CI. Tests that skip on a missing element pass green and guard nothing, so check the package list in `.github/workflows/ci.yml` before relying on one, and add the missing package in the same PR.
+- A new integration test file goes in `backend/tests/it/` as a module (`pub mod <name>;` in `tests/it/main.rs`), so `strom` is linked once and the tests run in parallel. Give a file its own `[[test]]` target in `backend/Cargo.toml` only when it changes process-global state (a stand-in element under a real name, a removed or re-ranked factory, a log handler that counts every critical) or aborts the process when the bug it guards comes back (a panic in a GObject callback, #1283), and say why next to the target. Every test must call `gst::init()` itself, not count on another test in the process having done it, and registers statically linked plugins through `common::init_static_plugins()`, never with a plugin's own `plugin_register_static()`: two threads registering one plugin at once fail.
+- A test that requires a GStreamer element must be able to run in CI. Tests that skip on a missing element pass green and guard nothing, so check the package lists of the CI images (`.github/ci-images/`) and the build jobs in `.github/workflows/ci.yml` before relying on one, and add the missing package in the same PR.
+- Exception to the rule above: an element CI cannot have (NDI SDK, a DeckLink card, ASIO) does not hold a fix back. Test the block's own logic with a stand-in, such as its input adaptation into a `fakesink` in place of the hardware sink, and say in the PR body that CI does not run the real element (#969).
+- A test of code that reads or rewrites video timestamps feeds it video with B-frames. x264enc with `tune=zerolatency` or `speed-preset=ultrafast` makes none, and PTS that never step back hid a bug in the MPEG-TS arrival retiming: B-frames went out at the wrong time and video drifted behind audio (#1265).
 - State in the PR body which tests you actually ran, and which were skipped or not run. "CI is green" is not the same as "the new test executed".
+- Write the PR body from `.github/PULL_REQUEST_TEMPLATE.md`. `gh pr create --body` and `--body-file` skip the template, so read it first.
 
 ## Dead Code
 - Never use blanket `#![allow(dead_code)]`. Each case must be handled individually. Never use `#[allow(dead_code)]` in `strom-types`.

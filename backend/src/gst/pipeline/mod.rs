@@ -4,10 +4,13 @@ mod bus;
 mod construction;
 pub(crate) mod effects;
 mod lifecycle;
+pub(crate) use lifecycle::STOP_DRAIN_TIMEOUT;
+pub use lifecycle::{StopDrainOutcome, StopDrains};
 mod linking;
-mod properties;
+pub(crate) mod properties;
 mod srt;
 mod state;
+mod warning_gate;
 mod webrtc;
 
 use crate::events::EventBroadcaster;
@@ -19,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use strom_types::{BlockDefinition, BlockInstance, FlowId, Link, PipelineState, PropertyValue};
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, error, warn};
 
 /// Result of processing links with automatic tee insertion.
 struct ProcessedLinks {
@@ -137,6 +140,13 @@ pub enum PipelineError {
     #[error("Invalid flow: {0}")]
     InvalidFlow(String),
 
+    #[error("Flow not found: {0}")]
+    FlowNotFound(String),
+
+    /// The flow exists, or might, but has no running pipeline.
+    #[error("Flow not running: {0}")]
+    FlowNotRunning(String),
+
     #[error("Property {property} on element {element} cannot be changed in {state:?} state")]
     PropertyNotMutable {
         element: String,
@@ -155,6 +165,11 @@ pub enum PipelineError {
 
     #[error("Endpoint conflict: {0}")]
     EndpointConflict(String),
+
+    /// The request was made against state that has changed since the client
+    /// read it (a stinger library edited by someone else).
+    #[error("{0}")]
+    Conflict(String),
 }
 
 /// Manages a single GStreamer pipeline for a flow.
@@ -172,10 +187,26 @@ pub struct PipelineManager {
     pad_properties: HashMap<String, HashMap<String, HashMap<String, PropertyValue>>>,
     /// Block-specific bus message handler IDs (allows blocks to register their own bus message handlers)
     block_message_handlers: Vec<gst::glib::SignalHandlerId>,
+    /// Number of `add_signal_watch()` calls made on the flow bus, counted at
+    /// the call site. `remove_signal_watch()` is ref-counted and one call past
+    /// the matching add is a GStreamer CRITICAL, so the removes are driven by
+    /// this rather than by the handler count — a block may register a message
+    /// handler without taking a watch of its own.
+    bus_signal_watches: usize,
     /// Bus message handler connection functions from blocks (called when pipeline starts)
     block_message_connect_fns: Vec<crate::blocks::BusMessageConnectFn>,
     /// Element signal setup functions from blocks (called when pipeline starts)
     element_setup_fns: Vec<crate::blocks::ElementSetupFn>,
+    /// Stop drain functions from blocks (run when the pipeline is stopped)
+    stop_drain_fns: Vec<crate::blocks::StopDrainFn>,
+    /// Set when a stop begins. The bus handler then does not report an EOS
+    /// as the flow ending on its own: a stop drain may cause one.
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the bus handler on an EOS of the whole pipeline. Stop drains
+    /// are skipped for a flow that already ended: there is no data left to
+    /// drain. An error alone does not set it, since a flow can keep running
+    /// after one.
+    flow_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Thread priority state tracker (tracks whether priority was successfully set)
     thread_priority_state: Option<ThreadPriorityState>,
     /// Thread registry for tracking streaming threads (optional, for CPU monitoring)
@@ -228,6 +259,9 @@ pub struct PipelineManager {
     /// audio `volume` elements. Eliminates zipper noise on fader drags and
     /// click artifacts on mute toggles.
     volume_ramps: crate::gst::volume_ramp::VolumeRampManager,
+    /// Set when `stop()` gave up on `set_state(Null)`. The abandoned thread
+    /// still holds the pipeline's state lock, so `Drop` must not try again.
+    null_state_wedged: bool,
 }
 
 impl Drop for PipelineManager {
@@ -242,10 +276,46 @@ impl Drop for PipelineManager {
         self.probe_manager.deactivate_all();
         self.stop_qos_broadcast_task();
 
+        // Graceful shutdown and teardown_flow take the drains first. Any left
+        // here belong to a pipeline dropped some other way, and the block's
+        // final output (an open recording fragment) is lost.
+        if !self.stop_drain_fns.is_empty()
+            && self.pipeline.current_state() == gst::State::Playing
+            && !self.flow_ended.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            warn!(
+                "Pipeline '{}': dropped while playing without running {} stop drain(s)",
+                self.flow_name,
+                self.stop_drain_fns.len()
+            );
+        }
+
         // Ensure pipeline is in Null state before releasing references.
-        // If stop() was already called this is a no-op.
+        // If stop() was already called this is a no-op. If stop() gave up on
+        // it, trying again would only block on the same wedged transition.
+        if self.null_state_wedged {
+            return;
+        }
+        crate::gst::underlay::quiesce_underlay_restarts(self.pipeline.upcast_ref());
         let pipeline = self.pipeline.clone();
-        let _ = std::thread::spawn(move || pipeline.set_state(gst::State::Null)).join();
+        if let Err(lifecycle::DeadlineError::TimedOut) = lifecycle::run_with_deadline(
+            move || pipeline.set_state(gst::State::Null),
+            lifecycle::NULL_STATE_TIMEOUT,
+        ) {
+            error!(
+                "Pipeline '{}': set_state(NULL) on drop did not complete within {}s — abandoning it, its resources will leak",
+                self.flow_name,
+                lifecycle::NULL_STATE_TIMEOUT.as_secs()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+impl PipelineManager {
+    /// Queue a stop drain, as a block does at build time.
+    pub(crate) fn push_stop_drain_for_test(&mut self, drain: crate::blocks::StopDrainFn) {
+        self.stop_drain_fns.push(drain);
     }
 }
 
@@ -277,7 +347,7 @@ pub(crate) mod test_utils {
 mod tests {
     use super::*;
     use crate::blocks::BlockRegistry;
-    use strom_types::{Element, Flow};
+    use strom_types::{Element, Flow, StromEvent};
 
     fn create_test_flow() -> Flow {
         let mut flow = Flow::new("Test Pipeline");
@@ -309,25 +379,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_create_pipeline() {
-        gst::init().unwrap();
-        let flow = create_test_flow();
-        let events = EventBroadcaster::default();
-        let registry = BlockRegistry::new("test_blocks.json");
-        let manager = PipelineManager::new(
-            &flow,
-            events,
-            &registry,
-            default_test_ice_servers(),
-            "all".to_string(),
-            None,
-            std::path::PathBuf::from("./media"),
-            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-        );
-        assert!(manager.is_ok());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn test_start_stop_pipeline() {
         gst::init().unwrap();
         let flow = create_test_flow();
@@ -342,6 +393,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .unwrap();
 
@@ -362,6 +414,165 @@ mod tests {
         assert_eq!(state.unwrap(), PipelineState::Null);
     }
 
+    fn build_test_manager(events: EventBroadcaster) -> PipelineManager {
+        gst::init().unwrap();
+        let registry = BlockRegistry::new("test_blocks.json");
+        PipelineManager::new(
+            &create_test_flow(),
+            events,
+            &registry,
+            default_test_ice_servers(),
+            "all".to_string(),
+            None,
+            std::path::PathBuf::from("./media"),
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    /// Bus handlers only fire with a GLib main loop running, as in main().
+    fn ensure_glib_main_loop() {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(crate::gst::start_glib_main_loop);
+    }
+
+    fn start_playing(manager: &mut PipelineManager) {
+        manager.start().unwrap();
+        let (result, state, _) = manager.pipeline.state(gst::ClockTime::from_seconds(10));
+        assert!(result.is_ok() && state == gst::State::Playing, "{state:?}");
+    }
+
+    fn flag_drain(
+        ran: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::blocks::StopDrainFn {
+        let ran = ran.clone();
+        Box::new(move || ran.store(true, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_drains_run_for_a_playing_pipeline() {
+        let mut manager = build_test_manager(EventBroadcaster::default());
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        manager.stop_drain_fns.push(flag_drain(&ran));
+        start_playing(&mut manager);
+        manager.stop().unwrap();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_drains_are_skipped_for_a_pipeline_that_never_played() {
+        let mut manager = build_test_manager(EventBroadcaster::default());
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        manager.stop_drain_fns.push(flag_drain(&ran));
+        manager.stop().unwrap();
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_drains_are_skipped_after_the_flow_ended() {
+        ensure_glib_main_loop();
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let mut manager = build_test_manager(events);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        manager.stop_drain_fns.push(flag_drain(&ran));
+        start_playing(&mut manager);
+        manager
+            .pipeline
+            .bus()
+            .unwrap()
+            .post(gst::message::Eos::builder().src(&manager.pipeline).build())
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !matches!(rx.recv().await, Ok(StromEvent::PipelineEos { .. })) {}
+        })
+        .await
+        .expect("EOS was not reported");
+        manager.stop().unwrap();
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// An error the flow keeps running after does not end it: a later stop
+    /// still runs the drains, or a recorder loses its open fragment.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_drains_run_after_an_error_the_flow_survived() {
+        ensure_glib_main_loop();
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let mut manager = build_test_manager(events);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        manager.stop_drain_fns.push(flag_drain(&ran));
+        start_playing(&mut manager);
+        manager
+            .pipeline
+            .bus()
+            .unwrap()
+            .post(
+                gst::message::Error::builder(gst::CoreError::Failed, "one branch failed")
+                    .src(&manager.pipeline)
+                    .build(),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !matches!(rx.recv().await, Ok(StromEvent::PipelineError { .. })) {}
+        })
+        .await
+        .expect("the error was not reported");
+        manager.stop().unwrap();
+        assert!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the stop drain was skipped after an error the flow kept running through"
+        );
+    }
+
+    /// A drain runs with the bus watch connected: an error it causes is
+    /// reported, and an EOS it causes is not reported as the flow ending.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_drains_run_with_the_bus_watch_connected() {
+        ensure_glib_main_loop();
+        let events = EventBroadcaster::default();
+        let mut rx = events.subscribe();
+        let mut manager = build_test_manager(events);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
+        let seen_in_drain = seen.clone();
+        let pipeline_weak = manager.pipeline.downgrade();
+        manager.stop_drain_fns.push(Box::new(move || {
+            let pipeline = pipeline_weak.upgrade().unwrap();
+            let bus = pipeline.bus().unwrap();
+            bus.post(gst::message::Eos::builder().src(&pipeline).build())
+                .unwrap();
+            bus.post(
+                gst::message::Error::builder(gst::CoreError::Failed, "drain failed")
+                    .src(&pipeline)
+                    .build(),
+            )
+            .unwrap();
+            // Messages are handled in order: once the error is reported, an
+            // EOS report would have come before it.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < until {
+                match rx.try_recv() {
+                    Ok(StromEvent::PipelineEos { .. }) => seen_in_drain.lock().unwrap().1 = true,
+                    Ok(StromEvent::PipelineError { .. }) => {
+                        seen_in_drain.lock().unwrap().0 = true;
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        }));
+        start_playing(&mut manager);
+        manager.stop().unwrap();
+        let (error_reported, eos_reported) = *seen.lock().unwrap();
+        assert!(error_reported, "an error during a drain was not reported");
+        assert!(
+            !eos_reported,
+            "an EOS during a drain was reported as the flow ending"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_invalid_element() {
         gst::init().unwrap();
@@ -370,7 +581,7 @@ mod tests {
 
         let events = EventBroadcaster::default();
         let registry = BlockRegistry::new("test_blocks.json");
-        let manager = PipelineManager::new(
+        let result = PipelineManager::new(
             &flow,
             events,
             &registry,
@@ -379,8 +590,17 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         );
-        assert!(manager.is_err());
+        match result {
+            Err(PipelineError::ElementCreation(msg)) => assert!(
+                msg.contains("src") && msg.contains("nonexistentelement"),
+                "error must name the element and its type: {}",
+                msg
+            ),
+            Err(other) => panic!("expected ElementCreation, got {:?}", other),
+            Ok(_) => panic!("a flow with an unknown element type was accepted"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -434,6 +654,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         );
         assert!(manager.is_ok());
 
@@ -461,6 +682,7 @@ mod tests {
             None,
             std::path::PathBuf::from("./media"),
             std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            Vec::new(),
         )
         .unwrap();
 

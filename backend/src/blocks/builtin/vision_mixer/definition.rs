@@ -26,14 +26,17 @@ fn vision_mixer_definition() -> BlockDefinition {
                     EnumValue {
                         value: "auto".to_string(),
                         label: Some("Auto (GPU first)".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "gpu".to_string(),
                         label: Some("GPU Only (OpenGL)".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "cpu".to_string(),
                         label: Some("CPU Only (Software)".to_string()),
+                        visible_when: None,
                     },
                 ],
             },
@@ -45,6 +48,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Number of inputs
         ExposedProperty {
@@ -63,6 +67,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // PGM output resolution
         ExposedProperty {
@@ -80,6 +85,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Multiview output resolution
         ExposedProperty {
@@ -99,6 +105,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // PGM output framerate
         ExposedProperty {
@@ -118,6 +125,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Multiview output framerate
         ExposedProperty {
@@ -137,6 +145,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Latency
         ExposedProperty {
@@ -154,6 +163,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Min upstream latency
         ExposedProperty {
@@ -171,6 +181,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Initial PGM input
         ExposedProperty {
@@ -186,6 +197,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Initial PVW input
         ExposedProperty {
@@ -201,6 +213,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Initial PGM source — overrides initial_pgm_input when non-empty.
         // Format: "input:N" or "pip:N".
@@ -219,6 +232,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Initial PVW source — overrides initial_pvw_input when non-empty.
         ExposedProperty {
@@ -236,6 +250,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Swap PVW/PGM positions in the multiview layout
         ExposedProperty {
@@ -255,18 +270,19 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Output pixel format
         ExposedProperty {
             name: "output_format".to_string(),
             label: "Output Pixel Format".to_string(),
-            description: "Pixel format for compositor outputs. Auto lets GStreamer negotiate."
-                .to_string(),
+            description: "Pixel format for the CPU compositor's outputs. Auto lets GStreamer negotiate. The GPU mixer emits RGBA in GL memory; a consumer converts it.".to_string(),
             property_type: PropertyType::Enum {
                 values: {
                     let mut v = vec![EnumValue {
                         value: String::new(),
                         label: Some("Auto".to_string()),
+                        visible_when: None,
                     }];
                     v.extend(common_video_pixel_format_enum_values(false));
                     v
@@ -280,21 +296,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
-        },
-        // GL download (GPU path only)
-        ExposedProperty {
-            name: "gl_download".to_string(),
-            label: "GL Download".to_string(),
-            description: "Download GPU memory to system memory on output. Disable to pass GL memory downstream (GPU path only).".to_string(),
-            property_type: PropertyType::Bool,
-            default_value: Some(PropertyValue::Bool(DEFAULT_GL_DOWNLOAD)),
-            mapping: PropertyMapping {
-                element_id: "_block".to_string(),
-                property_name: "gl_download".to_string(),
-                transform: None,
-            },
-            live: false,
-            persist: None,
+            visible_when: None,
         },
         // Shader FX engine (GPU path only)
         ExposedProperty {
@@ -310,6 +312,38 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
+        },
+        // Stinger input
+        ExposedProperty {
+            name: strom_types::stinger::ENABLE_STINGER_PROPERTY.to_string(),
+            label: "Stinger Input".to_string(),
+            description: "Add a stinger input: wire a Media Player with Mode set to Stinger clip source into it, and take stingers from the vision mixer panel. Classic stingers run on both backends; track-matte and mask-only stingers need the GPU backend and play as classic on the CPU one.".to_string(),
+            property_type: PropertyType::Bool,
+            default_value: Some(PropertyValue::Bool(false)),
+            mapping: PropertyMapping {
+                element_id: "_block".to_string(),
+                property_name: strom_types::stinger::ENABLE_STINGER_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: false,
+            persist: None,
+            visible_when: None,
+        },
+        ExposedProperty {
+            name: strom_types::stinger::STINGER_PREROLL_PROPERTY.to_string(),
+            label: "Stinger Preroll (ms)".to_string(),
+            description: "Delay from a stinger take to its first frame on air. Every take is programmed for that frame before the clip starts, so it lands frame-accurately; too short a delay for the machine and the clip's first frames arrive late (the take report says so).".to_string(),
+            property_type: PropertyType::UInt,
+            default_value: Some(PropertyValue::UInt(strom_types::stinger::DEFAULT_STINGER_PREROLL_MS)),
+            mapping: PropertyMapping {
+                element_id: "_block".to_string(),
+                property_name: strom_types::stinger::STINGER_PREROLL_PROPERTY.to_string(),
+                transform: None,
+            },
+            live: false,
+            persist: None,
+            visible_when: None,
         },
         // Show VU meters in multiview overlay
         ExposedProperty {
@@ -326,6 +360,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
         // Number of DSK inputs
         ExposedProperty {
@@ -337,22 +372,27 @@ fn vision_mixer_definition() -> BlockDefinition {
                     EnumValue {
                         value: "0".to_string(),
                         label: Some("None".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "1".to_string(),
                         label: Some("1 DSK".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "2".to_string(),
                         label: Some("2 DSK".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "3".to_string(),
                         label: Some("3 DSK".to_string()),
+                        visible_when: None,
                     },
                     EnumValue {
                         value: "4".to_string(),
                         label: Some("4 DSK".to_string()),
+                        visible_when: None,
                     },
                 ],
             },
@@ -364,6 +404,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         },
     ];
 
@@ -374,7 +415,10 @@ fn vision_mixer_definition() -> BlockDefinition {
         exposed_properties.push(ExposedProperty {
             name: format!("input_{}_label", i),
             label: format!("Input {} Label", i + 1),
-            description: format!("Label for input {} shown on multiview", i + 1),
+            description: format!(
+                "Label for input {} shown on multiview. Can be changed while the flow runs.",
+                i + 1
+            ),
             property_type: PropertyType::String,
             default_value: Some(PropertyValue::String(format!("In {}", i + 1))),
             mapping: PropertyMapping {
@@ -382,8 +426,9 @@ fn vision_mixer_definition() -> BlockDefinition {
                 property_name: format!("input_{}_label", i),
                 transform: None,
             },
-            live: false,
+            live: true,
             persist: None,
+            visible_when: None,
         });
     }
 
@@ -392,11 +437,13 @@ fn vision_mixer_definition() -> BlockDefinition {
         let mut pip_values = vec![EnumValue {
             value: "0".to_string(),
             label: Some("None".to_string()),
+            visible_when: None,
         }];
         for i in 1..=MAX_NUM_PIPS {
             pip_values.push(EnumValue {
                 value: i.to_string(),
                 label: Some(format!("{} PiP", i)),
+                visible_when: None,
             });
         }
         exposed_properties.push(ExposedProperty {
@@ -414,6 +461,7 @@ fn vision_mixer_definition() -> BlockDefinition {
             },
             live: false,
             persist: None,
+            visible_when: None,
         });
     }
 
@@ -423,7 +471,7 @@ fn vision_mixer_definition() -> BlockDefinition {
     // the operator picks its bg and overlays from the dedicated PiP panel.
 
     BlockDefinition {
-        id: "builtin.vision_mixer".to_string(),
+        id: super::BLOCK_ID.to_string(),
         name: "Vision Mixer".to_string(),
         description:
             "TV broadcast vision mixer with PVW/PGM workflow, transitions, and multiview output"
@@ -448,7 +496,7 @@ fn vision_mixer_definition() -> BlockDefinition {
                         format!("audio_in_{}", i),
                         format!("A{}", i),
                         MediaType::Audio,
-                        format!("queue_audio_{}", i),
+                        format!("audioconvert_audio_{}", i),
                         "sink".to_string(),
                     ));
                 }
@@ -456,7 +504,7 @@ fn vision_mixer_definition() -> BlockDefinition {
                     "pgm_audio_in",
                     "PGM Audio",
                     MediaType::Audio,
-                    "queue_audio_pgm",
+                    "audioconvert_audio_pgm",
                     "sink".to_string(),
                 ));
                 pads

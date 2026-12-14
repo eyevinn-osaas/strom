@@ -956,6 +956,19 @@ impl StromApp {
                                         ui.menu_button(egui_phosphor::regular::DOTS_THREE_VERTICAL, |ui| {
                                             ui.set_min_width(150.0);
 
+                                            // Rename: the Properties dialog with Name focused
+                                            if ui
+                                                .button(format!(
+                                                    "{} Rename…",
+                                                    egui_phosphor::regular::PENCIL_SIMPLE
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.pending_flow_properties =
+                                                    Some((flow.id, true));
+                                                ui.close();
+                                            }
+
                                             // Properties
                                             if ui
                                                 .button(format!(
@@ -964,38 +977,8 @@ impl StromApp {
                                                 ))
                                                 .clicked()
                                             {
-                                                self.editing_properties_flow_id = Some(flow.id);
-                                                self.properties_name_buffer = flow.name.clone();
-                                                self.properties_description_buffer = flow
-                                                    .properties
-                                                    .description
-                                                    .clone()
-                                                    .unwrap_or_default();
-                                                self.properties_clock_type_buffer =
-                                                    flow.properties.clock_type;
-                                                self.properties_ptp_domain_buffer = flow
-                                                    .properties
-                                                    .ptp_domain
-                                                    .map(|d| d.to_string())
-                                                    .unwrap_or_else(|| "0".to_string());
-                                                self.properties_ntp_server_buffer = flow
-                                                    .properties
-                                                    .ntp_server
-                                                    .clone()
-                                                    .unwrap_or_default();
-                                                self.properties_ntp_port_buffer = flow
-                                                    .properties
-                                                    .ntp_port
-                                                    .map(|p| p.to_string())
-                                                    .unwrap_or_else(|| "123".to_string());
-                                                self.properties_direct_media_timing_buffer =
-                                                    flow.properties.direct_media_timing;
-                                                self.properties_thread_priority_buffer =
-                                                    flow.properties.thread_priority;
-                                                self.properties_cpu_affinity_buffer =
-                                                    flow.properties.cpu_affinity;
-                                                self.properties_ephemeral_buffer =
-                                                    flow.properties.ephemeral;
+                                                self.pending_flow_properties =
+                                                    Some((flow.id, false));
                                                 ui.close();
                                             }
 
@@ -1327,8 +1310,13 @@ impl StromApp {
                     });
                     ui.separator();
 
-                    // Probe section
-                    if let Some(ref eid) = selected_id_for_probe {
+                    // Probe section. Buffer age is measured on a block's
+                    // inputs, so a source block gets no Probe button.
+                    let has_inputs = self
+                        .graph
+                        .get_selected_block()
+                        .is_some_and(|b| self.graph.block_has_inputs(b));
+                    if let Some(ref eid) = selected_id_for_probe.filter(|_| has_inputs) {
                         self.render_probe_button(ui, eid);
                         // render_probe_details adds its own separator when active
                         if !self.render_probe_details(ui, eid) {
@@ -1420,6 +1408,30 @@ impl StromApp {
                     // otherwise the borrow checker rejects the call.
                     let local_devices_loading = self.local_devices_loading();
 
+                    // Relay streams used by other SRT blocks, in any flow: a
+                    // relay id names one stream on its relay.
+                    let taken_srt_relay_ids = {
+                        let selected = self.graph.get_selected_block();
+                        let mut ids = std::collections::HashSet::new();
+                        if selected.is_some_and(|b| {
+                            strom_types::srt_relay::srt_relay_role(&b.block_definition_id)
+                                .is_some()
+                        }) {
+                            let selected_id = selected.map(|b| b.id.as_str());
+                            for flow in &self.flows {
+                                for b in &flow.blocks {
+                                    if flow_id == Some(flow.id) && selected_id == Some(&b.id) {
+                                        continue;
+                                    }
+                                    if let Some(key) = crate::srt_relay::block_relay_key(b) {
+                                        ids.insert(key);
+                                    }
+                                }
+                            }
+                        }
+                        ids
+                    };
+
                     // Then get mutable reference to block
                     if let (Some(block), Some(def)) =
                         (self.graph.get_selected_block_mut(), definition_opt)
@@ -1442,6 +1454,7 @@ impl StromApp {
                             &self.meter_data,
                             &self.spectrum_data,
                             &self.loudness_data,
+                            &self.audioprocessor_data,
                             &self.latency_data,
                             &self.mediaplayer_data,
                             &self.webrtc_stats,
@@ -1453,12 +1466,20 @@ impl StromApp {
                             &self.audio_devices,
                             local_devices_loading,
                             &mut self.qr_inline,
+                            self.devtools_link_warning.as_ref(),
                             &mut self.qr_cache,
                             recorder_filename,
                             recorder_start_time,
                             block_thumbnail,
                             &taken_endpoint_ids,
+                            &taken_srt_relay_ids,
+                            &self.capabilities,
                         );
+
+                        // The SRT editor reads the relays from the capabilities.
+                        if result.capabilities_refresh_requested {
+                            self.load_capabilities(ui.ctx().clone());
+                        }
 
                         // Trigger device discovery whenever a Local Input block's
                         // properties are rendered. 10 s TTL keeps repeated panel
@@ -1498,7 +1519,7 @@ impl StromApp {
                         }
 
                         // Handle VLC playlist download request (for MPEG-TS/SRT Output)
-                        if let Some((srt_uri, latency_ms)) = result.vlc_playlist_requested {
+                        if let Some((vlc_uri, latency_ms)) = result.vlc_playlist_requested {
                             // Get flow name for the stream title
                             let stream_name = self
                                 .current_flow()
@@ -1506,7 +1527,7 @@ impl StromApp {
                                 .unwrap_or_else(|| "SRT Stream".to_string());
 
                             let playlist_content =
-                                generate_vlc_playlist(&srt_uri, latency_ms, &stream_name);
+                                generate_vlc_playlist(&vlc_uri, latency_ms, &stream_name);
 
                             // Generate filename based on flow name
                             let safe_name: String = stream_name
@@ -1520,14 +1541,14 @@ impl StromApp {
 
                         // Handle VLC playlist download-only request (native mode)
                         #[cfg(not(target_arch = "wasm32"))]
-                        if let Some((srt_uri, latency_ms)) = result.vlc_playlist_download_only {
+                        if let Some((vlc_uri, latency_ms)) = result.vlc_playlist_download_only {
                             let stream_name = self
                                 .current_flow()
                                 .map(|f| f.name.clone())
                                 .unwrap_or_else(|| "SRT Stream".to_string());
 
                             let playlist_content =
-                                generate_vlc_playlist(&srt_uri, latency_ms, &stream_name);
+                                generate_vlc_playlist(&vlc_uri, latency_ms, &stream_name);
 
                             let safe_name: String = stream_name
                                 .chars()
@@ -1570,6 +1591,16 @@ impl StromApp {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
                         }
 
+                        // Handle replay operator page request (timeline Media Player)
+                        if let Some((flow_id, group)) = result.replay_page_url {
+                            let url = self.api.get_replay_page_url(&flow_id, &group);
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                        }
+                        if let Some((flow_id, group)) = result.replay_diagnostics_url {
+                            let url = self.api.get_replay_diagnostics_url(&flow_id, &group);
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                        }
+
                         // Handle WHIP ingest request (for WHIP Input)
                         if let Some(endpoint_id) = result.whip_ingest_url {
                             let ingest_url = self.api.get_whip_ingest_url(&endpoint_id);
@@ -1581,6 +1612,30 @@ impl StromApp {
                             let ingest_url = self.api.get_whip_ingest_url(&endpoint_id);
                             crate::clipboard::copy_text_with_ctx(ui.ctx(), &ingest_url);
                             self.status = "Ingest URL copied to clipboard".to_string();
+                        }
+
+                        // Handle remote control of an HTML source. Both
+                        // buttons need a link from the server first; which one
+                        // was pressed decides what happens when it arrives.
+                        if let Some((flow_id, block_id)) = result.devtools_qr_requested {
+                            if self.qr_inline.as_ref().is_some_and(|(bid, _)| bid == &block_id) {
+                                self.qr_inline = None;
+                            } else {
+                                self.request_devtools_link(
+                                    ui.ctx(),
+                                    flow_id,
+                                    block_id,
+                                    crate::app::devtools_links::LinkPurpose::Qr,
+                                );
+                            }
+                        }
+                        if let Some((flow_id, block_id)) = result.devtools_open_requested {
+                            self.request_devtools_link(
+                                ui.ctx(),
+                                flow_id,
+                                block_id,
+                                crate::app::devtools_links::LinkPurpose::Open,
+                            );
                         }
 
                         // Handle QR code toggle for WHEP player
@@ -1639,40 +1694,9 @@ impl StromApp {
 
                         // Handle live property updates (e.g., audiogain real-time control)
                         // Debounce: avoid flooding the backend on every slider drag frame.
-                        // drain_live_updates also flushes expired pending values so the
-                        // final slider position is always delivered.
-                        let updates_to_send = crate::properties::drain_live_updates(
-                            &mut self.live_property_debounce,
-                            result.live_property_updates,
-                        );
-                        // If there are still pending updates in the debounce map, schedule
-                        // a repaint so they get flushed once the interval expires.
-                        if self
-                            .live_property_debounce
-                            .values()
-                            .any(|v| v.pending.is_some())
-                        {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(
-                                crate::properties::LIVE_PROPERTY_DEBOUNCE_MS,
-                            ));
-                        }
-                        for update in updates_to_send {
-                            let api = self.api.clone();
-                            spawn_task(async move {
-                                if let Err(e) = api
-                                    .update_block_property(
-                                        &update.flow_id,
-                                        &update.block_id,
-                                        &update.property_name,
-                                        update.value,
-                                        None,
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!("Live property update failed: {}", e);
-                                }
-                            });
-                        }
+                        // Pending values are flushed every frame, so the final
+                        // slider position is always delivered.
+                        self.send_live_updates(ui.ctx(), result.live_property_updates);
                     } else {
                         ui.label("Block definition not found");
                     }
@@ -1902,6 +1926,31 @@ impl StromApp {
                         }
                     }
 
+                    // Setup dynamic content for Audio Processor blocks
+                    let processor_blocks: Vec<_> = self
+                        .graph
+                        .blocks
+                        .iter()
+                        .filter(|b| b.block_definition_id == strom_types::audioprocessor::BLOCK_ID)
+                        .map(|b| b.id.clone())
+                        .collect();
+
+                    for block_id in processor_blocks {
+                        if let Some(data) = self.audioprocessor_data.get(&flow_id, &block_id) {
+                            let data = data.clone();
+                            let height = crate::audioprocessor::calculate_compact_height();
+                            self.graph.set_block_content(
+                                block_id,
+                                crate::graph::BlockContentInfo {
+                                    additional_height: height + 10.0,
+                                    render_callback: Some(Box::new(move |ui, _rect| {
+                                        crate::audioprocessor::show_compact(ui, &data);
+                                    })),
+                                },
+                            );
+                        }
+                    }
+
                     // Setup dynamic content for audio analyzer blocks
                     let analyzer_blocks: Vec<_> = self
                         .graph
@@ -2040,7 +2089,10 @@ impl StromApp {
                         .graph
                         .blocks
                         .iter()
-                        .filter(|b| b.block_definition_id == "builtin.media_player")
+                        .filter(|b| {
+                            b.block_definition_id == "builtin.media_player"
+                                && !crate::properties::is_timeline_player(b)
+                        })
                         .map(|b| b.id.clone())
                         .collect();
 
