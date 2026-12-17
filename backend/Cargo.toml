@@ -247,12 +247,6 @@ path = "tests/ndi_input_native_video_test.rs"
 name = "ndi_output_input_memory_test"
 path = "tests/ndi_output_input_memory_test.rs"
 
-# Its raw-video refusal never fires in the shared process (Windows 3/3, Linux
-# 2/4), though it passes on its own. The cause is not found: #1254.
-[[test]]
-name = "mpegtssrt_multi_video_test"
-path = "tests/mpegtssrt_multi_video_test.rs"
-
 # Counts every GStreamer critical in the process.
 [[test]]
 name = "qos_probe_criticals_test"
@@ -323,6 +317,12 @@ path = "tests/whep_fanout_bench.rs"
 [[test]]
 name = "whep_output_repeated_ice_complete_test"
 path = "tests/whep_output_repeated_ice_complete_test.rs"
+
+# Aborts the process if its guard regresses (#1289); an abort would end every
+# test in its binary and not name this one.
+[[test]]
+name = "whip_input_repeated_ice_complete_test"
+path = "tests/whip_input_repeated_ice_complete_test.rs"
 
 # Re-ranks a factory to NONE and counts every GStreamer critical in the process.
 [[test]]
