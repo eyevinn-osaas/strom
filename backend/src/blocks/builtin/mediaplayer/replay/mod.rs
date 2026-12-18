@@ -14,6 +14,9 @@
 //!   edge; each player shows its latest frame at or before the cursor;
 //! - `player`: decode scheduling, frame store and the output tick; a source
 //!   switch at runtime (`cue {source}`, `source`) without a rebuild;
+//! - `still`: one JPEG frame of a TAMS source at a time (`GET
+//!   /api/flows/{id}/replay-still/{source_id}`), decoded in a temporary
+//!   pipeline that is not a player and not a flow;
 //! - `audio`: with `audio=true` the player also decodes the source's AAC from
 //!   the same segments (`decode`), keeps it beside the frames on the same
 //!   timeline and outputs one audio buffer per tick on `audio_out`: heard at
@@ -36,6 +39,7 @@ pub mod grid;
 pub mod player;
 pub mod source;
 pub mod source_offsets;
+pub mod still;
 pub mod timeline;
 
 use super::bridge::NetworkBuffer;
@@ -480,8 +484,11 @@ pub fn build(
         .name(&queue_id)
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
-    let out = gst::ElementFactory::make("identity")
+    // The output is a tee with `allow-not-linked`: an output nobody wired
+    // drops its buffers instead of posting `not-linked` (#1404, as #1032).
+    let out = gst::ElementFactory::make("tee")
         .name(&out_id)
+        .property("allow-not-linked", true)
         .build()
         .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
 
@@ -499,8 +506,9 @@ pub fn build(
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", queue_id, e)))?;
         let out_id = format!("{}:audio_out", instance_id);
-        let out = gst::ElementFactory::make("identity")
+        let out = gst::ElementFactory::make("tee")
             .name(&out_id)
+            .property("allow-not-linked", true)
             .build()
             .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", out_id, e)))?;
         Some((id, appsrc, queue_id, queue, out_id, out))
