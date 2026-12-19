@@ -121,6 +121,32 @@ workaround can go once we move past that version.
   now sets the property to 0 and limits only requests without a running time, in an upstream
   event probe (`backend/src/blocks/builtin/videoenc/keyframe_requests.rs`).
 
+### `gst_pad_set_offset` re-sends stream-start, and `GstVideoDecoder` drains on it
+- **Seen on:** GStreamer 1.28.8 (macOS, Homebrew) and the Ubuntu 26.04 GStreamer in Strom's
+  Docker image (Linux arm64). Read in the 1.22.0, 1.24.2 and 1.28.0 source.
+- **Symptom:** changing a pad's offset while data flows makes the pad push every sticky event
+  again: stream-start, caps, segment and tags, with their old sequence numbers. A
+  `GstVideoDecoder` downstream drains on each stream-start. `avdec_h264` and `avdec_h265`
+  then decode the frames up to the next keyframe without their references, flagged
+  `CORRUPTED`, and they show gray. Measured in Strom's SRT input, which moves the offset
+  every few seconds: 3 to 30% of program frames gray over 120 s runs (Linux, H.264 and
+  HEVC). Only the segment carries anything new.
+- **Repro:** untested as one line. A pad probe on `tsdemux`'s video pad that calls
+  `set_offset` with a new value every second, in front of `h264parse ! avdec_h264`, fed an
+  H.264 stream with long GOPs; count buffers flagged `CORRUPTED` after the decoder.
+- **Hint:** `gst_pad_set_offset` (`gstpad.c`) marks every sticky event not received and sets
+  `GST_PAD_FLAG_PENDING_EVENTS`. The stream-start case in
+  `gst_video_decoder_sink_event_default` (`gstvideodecoder.c`) calls
+  `gst_video_decoder_drain_out`, and gst-libav's drain flushes the codec. Re-sending is
+  documented ("resend all sticky events with updated offset"), so the cost is the decoder
+  treating an identical stream-start as a new stream. A probe that drops the repeat must
+  return `HANDLED`: on `DROP`, `push_sticky` leaves the event pending and re-sends it before
+  every buffer.
+- **Tests:** `mpegtssrt_arrival_retiming_test::offset_changes_do_not_restart_the_decoder`
+  and its B-frame and passthrough variants.
+- **Upstream:** not searched.
+- **Found in:** [#1325](https://github.com/Eyevinn/strom/issues/1325)
+
 ### `nvcodec` has no NVDEC 4:2:2 decode
 - **Seen on:** GStreamer 1.24, 1.26, 1.28 and main (sources read).
 - **Symptom:** H.264 4:2:2 10-bit falls back to CPU decode, even on Blackwell GPUs whose NVDEC
@@ -233,6 +259,29 @@ workaround can go once we move past that version.
   (1.29.3) makes the provider report devices added and removed. Not in the 1.28 branch as of
   2026-11-27.
 - **Found in:** [#1278](https://github.com/Eyevinn/strom/issues/1278).
+
+### GL on macOS: every GL context gives the process a Dock icon
+- **Seen on:** GStreamer 1.28.6 (Homebrew, macOS on Apple Silicon) and 1.28.9 (the Open Live
+  Ingest bundle). Other versions not checked; the call is unchanged on `main`.
+- **Symptom:** a process without a window becomes a `Foreground` app with a Dock icon as
+  soon as it creates a GL context, even one that never shows a window. `LSUIElement` in a
+  bundle's `Info.plist` does not prevent it. Measured with `lsappinfo info -only
+  applicationtype -app <pid>`: `UIElement` before, `Foreground` after.
+- **Repro:** measured.
+  `gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=5/1 ! glupload ! fakesink`
+  reports `Foreground` after a few seconds; the same line without `glupload` reports
+  `UIElement`.
+- **Hint:** read in the source, not traced: `gst_gl_window_cocoa_create_window`
+  (`gst-libs/gst/gl/cocoa/gstglwindow_cocoa.m`), which runs on the main thread for every
+  `GstGLContextCocoa`, ends with
+  `[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]`, whether or not the
+  window is ever shown. `gst_macos_main` (`gst/gstmacos.m`) sets Accessory before that. Setting
+  Regular only when the window is shown would fix it upstream.
+- **Tests:** `macos_dock_test` (headless Strom stays `UIElement` after the startup GL probe
+  and a GL flow). Strom works around it in headless mode by setting Accessory again from a
+  main run loop observer.
+- **Upstream:** not searched. Not reported.
+- **Found in:** [#1279](https://github.com/Eyevinn/strom/issues/1279).
 
 ## HTTP
 
@@ -596,6 +645,32 @@ workaround can go once we move past that version.
   towards the hard limit at startup.
 - **Upstream:** not searched.
 - **Found in:** [#1290](https://github.com/Eyevinn/strom/pull/1290)
+
+### `whepsrc` (webrtcsrc, WHEP signaller): not finalized after NULL and removal
+- **Seen on:** gst-plugin-webrtc 0.15.4, GStreamer 1.28 (Linux CI image). Other platforms and
+  1.22 not checked.
+- **Symptom:** a `whepsrc` that connected to a WHEP server and played for 2 s, then was set to
+  NULL, removed from its pipeline and dropped by the test, is still alive 10 s later: its own
+  ref count is 7 (one held by the report itself), it has no parent, and its inner `webrtcbin`
+  has a ref count of 10. Measured once on CI with no Strom block code in the pipeline. Whether
+  it is ever finalized after more than 10 s is not checked. In Strom's WHEP Input, which
+  rebuilds the session's `whepsrc` on reconnect, every reconnect leaves one such element (and
+  its `webrtcbin`) behind.
+- **Repro:** in Rust, play a bare pipeline `whepsrc whep-endpoint=http://192.0.2.1:8000/whep/x`
+  against a `whepserversink`, link each added pad to a `fakesink`, wait for webrtcbin's
+  `connection-state` to be `connected`, then set the `whepsrc` to NULL, remove it, drop it and
+  watch a `WeakRef` to it. Not tried as a `gst-launch` line.
+- **Hint:** a guess: references held inside the element after NULL, such as the signaller's
+  session objects or async tasks (a pending DELETE), or handlers on its children that capture
+  the parent. The source was not read.
+- **Tests:** `whep_input_reconnect_test::upstream_a_bare_whepsrc_is_not_finalized_after_null_and_removal`
+  passes while upstream leaks the element and fails once upstream finalizes it, so a fix is
+  noticed. `whep_input_reconnects_after_the_server_restarts_twice` requires only that the old
+  session is NULL and out of the pipeline, and `whep_input_failed_attempts_test` measures what
+  failed attempts against a server that is down cost in memory, threads and file descriptors.
+- **Upstream:** not searched.
+- **Found in:** [#1414](https://github.com/Eyevinn/strom/pull/1414), for
+  [#1356](https://github.com/Eyevinn/strom/issues/1356).
 
 ## Muxing
 

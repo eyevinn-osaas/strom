@@ -162,6 +162,19 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSString",
 ] }
+# Keeps headless Strom out of the Dock: see backend/src/macos_dock.rs. Also
+# already in the tree via eframe/winit.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSRunningApplication",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFRunLoop",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # Intel graphics driver version via DXGI (gst::demote_qsv_plugin, #1163).
@@ -317,6 +330,22 @@ path = "tests/vision_mixer_input_format_test.rs"
 [[test]]
 name = "whep_fanout_bench"
 path = "tests/whep_fanout_bench.rs"
+
+# Counts the memory, threads and open file descriptors of the whole process, which other
+# tests in a shared process change while it counts, and shortens the reconnect schedule of
+# every WHEP Input in its process (#1356).
+[[test]]
+name = "whep_input_failed_attempts_test"
+path = "tests/whep_input_failed_attempts_test.rs"
+
+# The acceptance guard of #1356 (media returns after two server restarts). It shortens the
+# reconnect schedule of every WHEP Input in its process, and it has to report on its own:
+# the shared `it` binary was ended by its 300 s watchdog before this late-sorting test
+# printed a result (#1422). Maintainers decided on #1356 (2026-12-18) that it gets its own
+# target until #1422 is settled.
+[[test]]
+name = "whep_input_reconnect_test"
+path = "tests/whep_input_reconnect_test.rs"
 
 # Aborts the process if its guard regresses (#1283); an abort would end every
 # test in its binary and not name this one.
