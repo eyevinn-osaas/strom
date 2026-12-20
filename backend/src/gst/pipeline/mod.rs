@@ -3,6 +3,7 @@
 mod bus;
 mod construction;
 pub(crate) mod effects;
+mod health;
 mod lifecycle;
 pub(crate) use lifecycle::STOP_DRAIN_TIMEOUT;
 pub use lifecycle::{StopDrainOutcome, StopDrains};
@@ -30,6 +31,15 @@ struct ProcessedLinks {
     links: Vec<Link>,
     /// Map of tee element IDs to their source spec (element:pad they're connected to)
     tees: HashMap<String, String>,
+}
+
+/// Links after the consumers of a vision mixer's outputs got a guard each.
+struct GuardedLinks {
+    /// The links, with `mixer_out -> guard` and `guard -> consumer` in place of
+    /// `mixer_out -> consumer`
+    links: Vec<Link>,
+    /// Element ids of the guards to create
+    guards: Vec<String>,
 }
 
 /// Aggregated QoS statistics for a single element.
@@ -226,6 +236,10 @@ pub struct PipelineManager {
     qos_aggregator: QoSAggregator,
     /// Handle for the periodic QoS stats broadcast task
     qos_broadcast_task: Option<tokio::task::JoinHandle<()>>,
+    /// Latest per-block health snapshot from the stalled-pad-task scan
+    block_health: std::sync::Arc<std::sync::RwLock<Vec<strom_types::flow::BlockHealth>>>,
+    /// Handle for the periodic block health scan task
+    block_health_task: Option<tokio::task::JoinHandle<()>>,
     /// PTP clock reference (stored for querying grandmaster/master info)
     ptp_clock: Option<gst_net::PtpClock>,
     /// PTP statistics (updated by statistics callback)
@@ -278,6 +292,7 @@ impl Drop for PipelineManager {
         self.probe_manager.stop_broadcast_task();
         self.probe_manager.deactivate_all();
         self.stop_qos_broadcast_task();
+        self.stop_block_health_task();
 
         // Graceful shutdown and teardown_flow take the drains first. Any left
         // here belong to a pipeline dropped some other way, and the block's
@@ -345,6 +360,9 @@ pub(crate) mod test_utils {
         panic!("timed out after {:?}: {}", timeout, msg);
     }
 }
+
+#[cfg(test)]
+mod contained_bus_tests;
 
 #[cfg(test)]
 mod tests {
