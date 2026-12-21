@@ -727,6 +727,29 @@ workaround can go once we move past that version.
 - **Found in:** #1252, #1514. Strom registers the RTP plugin first
   (`strom::gst::register_static_plugins`).
 
+### `whipserversrc` (webrtcsrc, WHIP server signaller): stopping it from a tokio worker aborts the process
+- **Seen on:** gst-plugin-webrtc 0.15.4, tokio 1.54.1, GStreamer 1.28 (Linux CI image). Other
+  platforms and 1.22 not checked.
+- **Symptom:** `set_state(Null)` on a pipeline holding a `whipserversrc`, called from a thread
+  that drives a tokio runtime (a `#[tokio::test(flavor = "multi_thread")]` body), panics with
+  "Cannot start a runtime from within a runtime". The panic is raised inside GStreamer's
+  `extern "C"` state-change callback, so it cannot unwind: "panic in a function that cannot
+  unwind", SIGABRT, and the whole test binary stops. Seen once, CI job 156744291449, test
+  `whip_output_flow_reports_no_pipeline_error_while_reconnecting`.
+- **Repro:** untested as `gst-launch` (it needs a tokio caller). In Rust: inside a multi-thread
+  tokio test, play a pipeline `whipserversrc ! fakesink`, then set it to NULL on the test's own
+  thread.
+- **Hint (from the backtrace, source not read further):** the state change reaches
+  `webrtcsrc/imp.rs:2267`, `:1704`, `:1967`, then the WHIP signaller's stop, which calls
+  `Runtime::block_on` on the plugin's runtime at `whip_signaller/imp.rs:1162`. tokio refuses
+  `block_on` on a thread that already runs a runtime.
+- **Tests:** `whip_output_reconnect_test` stops its server and client pipelines on a plain
+  `std::thread`, which is the workaround. Not checked: whether any Strom product path stops a
+  `whipserversrc` from a tokio worker (the WHIP Input block's own shutdown path was not read for
+  this entry).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1593, for #1564.
+
 ## Data flow
 
 ### `GstAggregator` stops on `not-negotiated` without posting to the bus
@@ -748,6 +771,15 @@ workaround can go once we move past that version.
 - **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
 
 ## Muxing
+
+### `isofmp4mux` (gst-plugin-isobmff): `add_elst_info` subtracts with overflow on a clipped AAC buffer
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; version not read from the log). Not seen on `Check (Linux)`.
+- **Symptom:** two muxer threads panic with `attempt to subtract with overflow` at `gstreamer-0.25.3/src/format/clock_time.rs:623`, from `add_elst_info` (`src/isobmff/fmp4mux/imp.rs:584`) <- `pop_buffer` (`:1008`) <- `queue_available_buffers` (`:1473`) <- `aggregate` (`:5133`). The aggregator then stops, nothing is recorded, and the Live Recorder cases time out. Measured: three of three PR runs (job 156224460862 and two others) panic the same way.
+- **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
+- **Hint:** guess, from reading `add_elst_info` only (the input values were not logged). The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it only underflows on a buffer whose end PTS is small, such as the first ones of a live stream. Why only macOS is not known: possibly the AAC encoder there (the existing skips in `live_recorder_test.rs` name FFmpeg 9.1 AAC, #1334) sets a clipping meta on a buffer that the Linux one does not. Strom feeds the muxer ordinary parsed AAC from `aacparse`; no Strom-side input fix is known.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#1571. Workaround: none in the code; the two cases are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
 
 ### `splitmuxsink`: a fragment is closed one GOP after its last frame
 - **Seen on:** GStreamer 1.28.2 (Linux, Docker) and 1.28.6 (Homebrew, macOS); the code is
