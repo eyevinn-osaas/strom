@@ -35,7 +35,7 @@ The schema is in the OpenAPI spec under the `replay` tag. Every WebSocket messag
 ```json
 {
   "api_version": 2,
-  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "still"],
+  "features": ["follow_live", "client_ref", "mark_at", "offset_ms", "jog_grid", "start_mode", "diagnostics", "source_switch", "cue_next", "source_offsets", "follow", "audio", "audio_levels", "audio_tracks", "audio_out_tracks", "still"],
   "groups": [
     {
       "flow_id": "...", "group": "r1", "time_domain": "tai", "ready": "ready",
@@ -278,7 +278,7 @@ The result is the group's motion after the command, the command's `client_ref`, 
 | `motion` | `cursor` (`at`, `frame`), `speed`, `live`, `cue`, `ramp` (`from`, `to`, `duration_ms`, `remaining_ms`). `null` until there is media. |
 | `on_air` | The picture going out: `at`, `frame`, `behind_live_ms` (against `live_edge`, a sawtooth), `behind_live_estimate_ms` (against the estimate, smooth: the one to show), `age_ms` (only `tai`). `null` until a picture went out. |
 | `range` | `start` (the earliest angle's start), `live_edge` (the end of what every angle has), `end` (the last any angle has; the cursor is clamped to `end − 1`), `live_edge_estimate` (the edge between the index's steps: smooth, updated every tick, never steps back, not even when `live_edge` does, e.g. an angle with less media comes; it then holds until the edge passes it), `growing`. Instants, not floored to frames. |
-| `angles[]` | Per angle: `block`, `source` (without credentials), `pending_source` (the source it is switching to, else `null`), `ready`, `fps`, `frame_rate_missing`, `offset_ms`, `extent`, `available_from` (an instant: where the angle's buffer starts now, the first media the store still has; it moves later as the store deletes old media, and nothing before it can be shown; `null` until the extent is known), `shown` (the source frame going out, at its own time: a source that restarts can change its frame phase), `in_sync` (the last tick found the frame that holds the group time), `in_gap`, `gaps`. |
+| `angles[]` | Per angle: `block`, `source` (without credentials), `pending_source` (the source it is switching to, else `null`), `ready`, `fps`, `frame_rate_missing`, `offset_ms`, `extent`, `available_from` (an instant: where the angle's buffer starts now, the first media the store still has; it moves later as the store deletes old media, and nothing before it can be shown; `null` until the extent is known), `shown` (the source frame going out, at its own time: a source that restarts can change its frame phase), `in_sync` (the last tick found the frame that holds the group time), `in_gap`, `gaps`, `held_frames` (offline export: one entry per segment that gave fewer frames than its timerange, `at` the first held frame and `frames` the output frames held; read it before stopping the export flow). |
 | `queue` | `clip_ref` (the `client_ref` of the clip the group holds as its cue, from `cue` or the queue, else `null`), `waiting` (clips queued). |
 
 `gaps` are holes in the recording, each with `duration_ms`. A hole is reported once the index has listed it from the media before it to the media after it, so a long hole is one gap. Seams shorter than one frame period are not gaps; a single missing frame is. `in_gap` is the hole the group time is in: the angle shows the last frame before it.
@@ -297,7 +297,20 @@ Set in the flow, on each player. The group takes its value from its players as b
 | `follow_live` | `true` | `false` if any is `false` | See the table above. |
 | `jog_grid` | `source` | `source` if any is `source` | The grid `jog` steps on. |
 | `start_mode` | `paused` | the first player's | `paused` (and `first`): paused at `range.start`. `live`: live as soon as the group is ready, unless a command came first. |
+| `audio_out_tracks` | `0` | per player | 0–8. `0`: the one summed `audio_out`. `N > 0`: also the pads `audio_out_0` … `audio_out_<N-1>` (see [Track pads](#track-pads)). Needs `audio` on; not with `pacing=offline`. Feature `audio_out_tracks`. |
 | `offset_ms` | `0` | per angle | Trim, within ±86400000 (a day): the angle's media moves this far on the group's axis, positive later. For cameras without a common time, or to adjust one. The times in the store do not change. Deprecated in favour of the flow's [source offsets](#source-offsets), which win for a listed source; this is the fallback for any other. |
+
+### Track pads
+
+With `audio` on and `audio_out_tracks = N`, the player has `audio_out` and `N` more audio pads. `audio_out` stays the sum of the selected tracks. Pad `audio_out_<k>` carries the source's audio track `k` alone, at unity and without the sum's limiter, as 48 kHz stereo F32: a mono track is the same signal on both channels, a track with more channels is downmixed. The caps of a pad never change.
+
+A track never moves to another pad:
+
+- a track left out of the `audio` command's `audio_tracks` is silence on its pad;
+- a source with fewer than `N` tracks gives silence on the pads it has no track for, also after a source switch;
+- tracks from `N` up have no pad (logged once per source); they are still in `audio_out` when selected.
+
+Each pad is heard as `audio_out` is: only with the audio switch on and the group playing forward at exactly 1x, with the same short fades.
 
 ## Examples
 
