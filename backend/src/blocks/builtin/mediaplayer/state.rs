@@ -1,5 +1,6 @@
 //! Media player runtime state, global registry, and lifecycle methods.
 
+use super::backpressure::Backpressure;
 use super::normalize_uri;
 use super::timing::Timing;
 use gstreamer as gst;
@@ -50,14 +51,18 @@ pub struct MediaPlayerState {
     pub audio_appsrcs: Vec<gst_app::AppSrc>,
     /// Playlist and current index (single lock for atomicity)
     pub playlist: RwLock<Playlist>,
-    /// Whether playback is paused
-    pub is_paused: AtomicBool,
+    /// Whether playback is paused. Shared with each bridge chain, which
+    /// passes nothing on to the flow while it is set.
+    pub is_paused: Arc<AtomicBool>,
     /// Set when a playlist that does not loop has played to its end, so
     /// nothing plays although the playlist is not empty. Cleared by whatever
     /// loads, seeks, resumes or replaces the playlist.
     pub ended: AtomicBool,
     /// Whether to loop the playlist
     pub loop_playlist: AtomicBool,
+    /// Whether the outputs get EOS once a playlist that does not loop has
+    /// played to its end. Always false for a stinger clip source.
+    pub eos_at_end: bool,
     /// Block ID for event broadcasting
     pub block_id: String,
     /// Flow ID for event broadcasting
@@ -100,6 +105,8 @@ pub struct MediaPlayerState {
     /// by every stream so audio and video stay together. Reset on file
     /// switch, seek and resume.
     pub timing: Arc<Timing>,
+    /// Makes the bridge of a player with sync off wait for its consumer.
+    pub backpressure: Arc<Backpressure>,
     /// Weak reference to the main pipeline (for computing running time in the bridge).
     pub main_pipeline: gst::glib::WeakRef<gst::Pipeline>,
     /// Handler id of the signal watch on the internal pipeline's bus.
@@ -567,19 +574,39 @@ impl MediaPlayerState {
         }
         // Marked here, not in `next_locked`: a `next` on the last file fails
         // the same way while that file still plays.
-        {
+        let at_end = {
             let pl = self
                 .playlist
                 .read()
                 .map_err(|e| format!("Lock error: {}", e))?;
-            if !self.loop_playlist.load(Ordering::SeqCst)
+            let at_end = !self.loop_playlist.load(Ordering::SeqCst)
                 && !pl.files.is_empty()
-                && pl.current_index + 1 >= pl.files.len()
-            {
+                && pl.current_index + 1 >= pl.files.len();
+            if at_end {
                 self.ended.store(true, Ordering::SeqCst);
             }
+            at_end
+        };
+        if at_end && self.eos_at_end {
+            self.end_outputs();
+            return Err("End of playlist".to_string());
         }
         self.next_locked().map(|()| true)
+    }
+
+    /// Send EOS on every output. Each `appsrc` sends it after what it still
+    /// holds, so the last frames go out first.
+    fn end_outputs(&self) {
+        for appsrc in self.video_appsrcs.iter().chain(&self.audio_appsrcs) {
+            if let Err(e) = appsrc.end_of_stream() {
+                warn!(
+                    "Media Player {}: could not end {}: {:?}",
+                    self.block_id,
+                    appsrc.name(),
+                    e
+                );
+            }
+        }
     }
 
     /// Go to the previous file.
@@ -657,6 +684,7 @@ impl MediaPlayerState {
 
         // Set internal pipeline to READY to flush the old stream
         self.settle();
+        let released = self.backpressure.release();
         pipeline.set_state(gst::State::Ready).map_err(|e| {
             error!("Failed to set internal pipeline to Ready: {:?}", e);
             "Failed to prepare pipeline for file switch".to_string()
@@ -679,6 +707,8 @@ impl MediaPlayerState {
         for elem in &dynamic_elements {
             let _ = pipeline.remove(elem);
         }
+        // The new file waits for the consumer as the old one did.
+        drop(released);
 
         // Reset linked flags and timestamp offset so new pads get linked
         // and the bridge recomputes the offset from the first buffer
@@ -817,6 +847,8 @@ impl MediaPlayerState {
             .as_ref()
             .ok_or("Internal pipeline not created")?;
         self.settle();
+        // Until the appsinks are paused: see `backpressure`.
+        let _released = self.backpressure.release();
         let result = if is_stopped(pipeline) {
             // Pausing a pipeline that never started starts its source.
             self.expect_source();
@@ -825,16 +857,28 @@ impl MediaPlayerState {
             // A pause that reaches the pipeline while it changes state, on
             // its way up or after a sink added while it plays made it lose
             // its state, only changes its target: a chain already PLAYING
-            // plays on (gstelement.c `gst_element_set_state_func`). The
-            // appsinks are paused themselves, so no data leaves for the flow
-            // either way.
-            pipeline.set_state(gst::State::Paused).inspect(|_| {
-                for sink in pipeline
+            // plays on (gstelement.c `gst_element_set_state_func`). So the
+            // appsinks are paused themselves. That alone has not held back a
+            // stream that starts late (#1469): the bridge also drops what an
+            // appsink hands it while `is_paused` is set.
+            let appsinks = || {
+                pipeline
                     .iterate_elements()
                     .into_iter()
                     .flatten()
                     .filter(|e| e.is::<gst_app::AppSink>())
-                {
+                    .collect::<Vec<_>>()
+            };
+            // An async sink that leaves PLAYING waits for a new buffer before
+            // it is PAUSED, and the paused clocksync in front of it holds that
+            // buffer back: it would stay PLAYING, pending PAUSED, until the
+            // next play. Only this change is made synchronous.
+            let synchronous = appsinks();
+            for sink in &synchronous {
+                sink.set_property("async", false);
+            }
+            let result = pipeline.set_state(gst::State::Paused).inspect(|_| {
+                for sink in appsinks() {
                     if let Err(e) = sink.set_state(gst::State::Paused) {
                         warn!(
                             "Media Player {}: failed to pause {}, it may keep sending: {}",
@@ -844,7 +888,11 @@ impl MediaPlayerState {
                         );
                     }
                 }
-            })
+            });
+            for sink in &synchronous {
+                sink.set_property("async", true);
+            }
+            result
         };
         result.map_err(|e| {
             self.mark_source_ready();
@@ -1016,10 +1064,11 @@ impl MediaPlayerState {
     /// cue of the next clip flushes it instead, which clears the EOS and
     /// starts it again; that clip then negotiates afresh. The flush is local
     /// to this output's branches: a mixer takes a flush on one sink pad
-    /// without passing it on. A healthy output is left alone; this player
-    /// never ends its outputs itself, so one at EOS has stopped. An output
-    /// that is not linked is left alone too: a flush cannot link it. Returns
-    /// whether it restarted any.
+    /// without passing it on. A healthy output is left alone. This player
+    /// ends its outputs itself only with `eos_at_end`, which a stinger clip
+    /// source never has, so one at EOS here has stopped. An output that is
+    /// not linked is left alone too: a flush cannot link it. Returns whether
+    /// it restarted any.
     fn restart_stopped_outputs(&self) -> bool {
         let mut restarted = false;
         for appsrc in self.video_appsrcs.iter().chain(&self.audio_appsrcs) {
@@ -1245,6 +1294,8 @@ impl MediaPlayerState {
             self.timing.reset(guard.as_ref(), &self.main_pipeline);
         }
 
+        // No `backpressure.release()`: the flush itself ends a waiting bridge,
+        // which then drops its pre-seek buffer.
         let seek_result = source.seek_simple(
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
             gst::ClockTime::from_nseconds(position_ns),
@@ -1336,6 +1387,7 @@ impl MediaPlayerState {
     /// callback — which reads the same lock — cannot be blocked by a
     /// `set_state(Null)` that is itself waiting for the callback's thread.
     pub fn shutdown(&self) {
+        self.backpressure.release_for_good();
         // Wait out a control call in progress, then for the source to finish
         // setting up: going to NULL while it does deadlocks like any other
         // state change (see `settle`).
@@ -1383,6 +1435,7 @@ fn is_stopped(pipeline: &gst::Pipeline) -> bool {
 /// down explicitly and leaves nothing for this to do.
 impl Drop for MediaPlayerState {
     fn drop(&mut self) {
+        self.backpressure.release_for_good();
         if let Ok(guard) = self.internal_pipeline.read() {
             if let Some(ref pipeline) = *guard {
                 debug!(

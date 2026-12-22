@@ -14,6 +14,7 @@
 //! - **timeline**: an indexed source on a timeline shared by its group
 //!   (`replay`), a separate engine.
 
+mod backpressure;
 mod bridge;
 mod builder;
 mod definition;
@@ -225,6 +226,7 @@ mod tests {
     /// Helper to create a MediaPlayerState for testing (no GStreamer elements).
     fn test_state(flow_id: Uuid, block_id: &str, playlist: Vec<String>) -> MediaPlayerState {
         MediaPlayerState {
+            backpressure: Default::default(),
             instance_id: Uuid::new_v4(),
             source_element: gst::glib::WeakRef::new(),
             internal_pipeline: RwLock::new(None),
@@ -234,9 +236,10 @@ mod tests {
                 files: playlist,
                 current_index: 0,
             }),
-            is_paused: AtomicBool::new(false),
+            is_paused: Arc::new(AtomicBool::new(false)),
             ended: AtomicBool::new(false),
             loop_playlist: AtomicBool::new(true),
+            eos_at_end: false,
             block_id: block_id.to_string(),
             flow_id,
             control: std::sync::Mutex::new(()),

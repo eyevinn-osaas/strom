@@ -34,6 +34,17 @@ workaround can go once we move past that version.
   its state because a sink was added while it played, returns without error and leaves sinks
   PLAYING: data keeps flowing with the pipeline reporting its target as PAUSED. The player
   pauses its appsinks itself.
+- **Also seen:** GStreamer 1.28.2 (Linux, CI), audio starting 1 s after video, player paused
+  within 10 ms of a load: with the player pausing its appsinks too, audio buffers (1, 29 or 70
+  per run) still reached the output, in 77 of 100 runs, and no appsink reported PLAYING as its
+  current or pending state 2 s later. The cause inside GStreamer is not identified. The bridge drops
+  samples while the player is paused (#1469); test
+  `media_player_pause_late_audio_test::pause_right_after_a_load_keeps_late_audio_silent`.
+- **Also:** an `async=true` sink going from PLAYING to PAUSED is not PAUSED until another buffer
+  reaches it, and a paused `clocksync` in front of it lets none through, so it stays PLAYING,
+  pending PAUSED (`gstbasesink.c` and `gstclocksync.c` at 1.28.2, read, not traced). Expected
+  GStreamer behaviour, not a bug. The player turns `async` off on its appsinks for the pause;
+  test `bridge::tests::a_pause_completes_when_no_further_buffer_arrives`.
 - **Repro:** not possible with `gst-launch-1.0`; the two tests below.
 - **Hint:** read in `gstelement.c` at 1.28.8, not traced: while a change is under way,
   `gst_element_set_state_func` returns after updating the target and pending state (`was_busy`)
@@ -867,6 +878,28 @@ workaround can go once we move past that version.
 - **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
 - **Upstream:** not searched.
 - **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
+### `splitmuxsink`: a file sink that cannot open its file pauses the source behind a `tee`
+- **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).
+- **Symptom:** an `mp4` recording into a folder that does not exist logs "Could not open file" and
+  "Could not start new output sink", and a source feeding the branch through a `tee` pauses a few
+  seconds later without an error of its own.
+- **Repro:** untested as `gst-launch`: `videotestsrc is-live=true ! x264enc ! h264parse !
+  splitmuxsink location=/no/such/folder/f%05d.mp4`.
+- **Hint:** measured in CI: the push into the failed branch returns `FLUSHING` to the recorder's
+  input, which a `tee` hands on to the source. With the input guard containing it, the other leg
+  of the `tee` received 60 buffers in the next 2 s. Also measured: a pipeline holding the failed
+  `splitmuxsink` did not reach `NULL`: the sink stays in `READY` with `PAUSED` pending, and
+  `set_state(NULL)` on the pipeline fails with the other elements still `PLAYING`. Inferred from
+  the bus errors: on the way down the pipeline asks the sink for `PAUSED`, which opens the file
+  again and fails.
+- **Tests:** `recorder_branch_failure_test::an_mp4_recorder_that_cannot_open_its_file_does_not_stop_the_others`
+  reports what the branch did.
+- **Upstream:** not searched.
+- **Found in:** strom#1353. Workaround: the recording guard treats `FLUSHING` as a failure of the
+  branch (`backend/src/blocks/builtin/branch_guard.rs`), and a flow stop locks such a sink and sets it
+  to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
+  repeated on a beta build.
 
 ## Switching
 

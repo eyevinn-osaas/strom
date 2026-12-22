@@ -373,7 +373,8 @@ pub fn media_player_definition() -> BlockDefinition {
             ExposedProperty {
                 name: "sync".to_string(),
                 label: "Sync".to_string(),
-                description: "Pace playback at real-time rate. Disable for fastest-possible throughput."
+                description: "Pace playback at real-time rate. Disable to play as fast as the \
+                              outputs take the media, for file import."
                     .to_string(),
                 property_type: PropertyType::Bool,
                 default_value: Some(PropertyValue::Bool(true)),
@@ -453,6 +454,23 @@ pub fn media_player_definition() -> BlockDefinition {
                 mapping: PropertyMapping {
                     element_id: "_block".to_string(),
                     property_name: "loop_playlist".to_string(),
+                    transform: None,
+                },
+                live: false,
+                persist: None,
+                visible_when: in_modes(&[PlayerMode::Playlist]),
+            },
+            ExposedProperty {
+                name: "eos_at_end".to_string(),
+                label: "EOS At End".to_string(),
+                description: "Send EOS when a non-looping playlist has played to its end. \
+                              Nothing more plays until the flow restarts"
+                    .to_string(),
+                property_type: PropertyType::Bool,
+                default_value: Some(PropertyValue::Bool(false)),
+                mapping: PropertyMapping {
+                    element_id: "_block".to_string(),
+                    property_name: "eos_at_end".to_string(),
                     transform: None,
                 },
                 live: false,
@@ -548,6 +566,7 @@ mod tests {
                 "num_video_tracks",
                 "num_audio_tracks",
                 "loop_playlist",
+                "eos_at_end",
                 "position_update_interval",
             ])
         );
