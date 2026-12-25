@@ -1,0 +1,992 @@
+//! A WHIP Input refuses a publisher whose video it cannot take, and takes one
+//! that offers H.264 among other codecs (#1700).
+//!
+//! The refused offers are hand-written and POSTed through the app's router to a
+//! running flow's endpoint, so no browser and no encoder are needed.
+//!
+//! The mixed offer is a real `whipclientsink` publisher's H.264 offer with VP8
+//! added, as the first choice, on its way to the endpoint. That makes the offer
+//! the same on every GStreamer version, and the publisher's H.264 has to come
+//! out of the block decoded. It passes with or without the refusal: it guards
+//! against refusing too much.
+//!
+//! Decoded video has stopped after a few frames in CI (#1730), so each cycle
+//! counts the buffers at every stage from the publisher to the flow's sink, and
+//! a cycle that falls short of its frames says where they stopped. It also
+//! counts the packets the publisher hands its network sink, those the session
+//! takes off the network and those on both sides of its jitterbuffer, and
+//! prints the jitterbuffer's statistics and both `webrtcbin`s' states.
+
+use crate::common;
+use crate::common::bounded::{run_within, Progress};
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::Router;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use strom::state::AppState;
+use strom_types::block::{BlockInstance, Position};
+use strom_types::element::{Element, Link};
+use strom_types::{Flow, FlowId, PropertyValue, StromEvent};
+use tokio::sync::broadcast::error::TryRecvError;
+use tokio::sync::broadcast::Receiver;
+use tower::ServiceExt;
+
+const BLOCK_ID: &str = "whip";
+
+/// Skipping on a missing element passes green and guards nothing, so CI sets
+/// `STROM_REQUIRE_GST_PLUGINS=1` to turn a skip into a failure.
+const REQUIRED: &[&str] = &[
+    "whipserversrc",
+    "webrtcbin",
+    "nicesrc",
+    "nicesink",
+    "dtlssrtpenc",
+    "appsrc",
+    "decodebin",
+    "tee",
+];
+
+/// A publisher's offer with one video section carrying `codecs`, as
+/// `(payload type, encoding name)`. The ICE and DTLS values are syntactically
+/// valid and never used.
+fn video_offer(codecs: &[(u8, &str)]) -> String {
+    let payloads: Vec<String> = codecs.iter().map(|(pt, _)| pt.to_string()).collect();
+    let mut sdp = format!(
+        "v=0\r\n\
+o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+a=msid-semantic: WMS stream0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF {}\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=rtcp:9 IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:abcd\r\n\
+a=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 7B:8B:F0:65:5F:78:E2:51:3B:AC:6F:F3:3F:46:1B:35:DC:B8:5F:64:1A:24:C2:43:F0:A1:58:D0:A1:2C:19:08\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=msid:stream0 track0\r\n\
+a=rtcp-mux\r\n\
+a=rtcp-rsize\r\n",
+        payloads.join(" ")
+    );
+    for (pt, name) in codecs {
+        sdp.push_str(&format!(
+            "a=rtpmap:{pt} {name}/90000\r\na=rtcp-fb:{pt} nack\r\na=rtcp-fb:{pt} nack pli\r\n"
+        ));
+        if *name == "H264" {
+            sdp.push_str(&format!(
+                "a=fmtp:{pt} level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+            ));
+        }
+    }
+    sdp.push_str("a=ssrc:2002 cname:test\r\na=ssrc:2002 msid:stream0 track0\r\n");
+    sdp
+}
+
+/// A video-only WHIP Input with one slot.
+fn whip_flow(endpoint_id: &str) -> Flow {
+    let mut flow = Flow::new("whip_input_codec_refusal");
+    let properties = HashMap::from([
+        (
+            "endpoint_id".to_string(),
+            PropertyValue::String(endpoint_id.to_string()),
+        ),
+        (
+            "mode".to_string(),
+            PropertyValue::String("video".to_string()),
+        ),
+        ("max_sessions".to_string(), PropertyValue::Int(1)),
+    ]);
+    flow.blocks.push(BlockInstance {
+        id: BLOCK_ID.to_string(),
+        block_definition_id: "builtin.whip_input".to_string(),
+        name: None,
+        properties,
+        position: Position { x: 0.0, y: 0.0 },
+        runtime_data: None,
+        computed_external_pads: None,
+    });
+    flow
+}
+
+/// POST `offer` to the endpoint and return the status and the body.
+async fn post_offer(router: &Router, endpoint_id: &str, offer: String) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/whip/{endpoint_id}"))
+        .header("content-type", "application/sdp")
+        .body(Body::from(offer))
+        .expect("request");
+    let response = tokio::time::timeout(Duration::from_secs(60), router.clone().oneshot(request))
+        .await
+        .expect("the WHIP POST did not answer within 60 s")
+        .expect("router answers");
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_in_an_unsupported_codec_is_refused_and_the_slot_freed() {
+    gst::init().expect("gstreamer init");
+    common::init_static_plugins();
+    if !common::plugins_available(REQUIRED) {
+        return;
+    }
+    let endpoint_id = "codec-refused";
+    let state = common::state::new();
+    let flow = whip_flow(endpoint_id);
+    let flow_id = flow.id;
+    state.upsert_flow(flow).await.expect("upsert_flow failed");
+    state.start_flow(&flow_id).await.expect("start_flow failed");
+    let router = strom::create_app_with_state(state.app()).await;
+    let config = state
+        .whip_session_manager()
+        .get_endpoint_config(endpoint_id)
+        .expect("start_flow registers the endpoint");
+
+    for codec in ["VP8", "VP9", "H265"] {
+        let offer = video_offer(&[(96, codec)]);
+        let (status, body) = post_offer(&router, endpoint_id, offer).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{codec}: {body}");
+        assert!(
+            body.contains("H264"),
+            "{codec}: the refusal does not name the supported codecs: {body}"
+        );
+        // The endpoint has one slot: it is free only if the refusal gave it back.
+        let slot = config.allocate_slot("probe");
+        assert_eq!(slot, Some(0), "{codec}: the refused POST kept its slot");
+        config.release_slot(0, "probe");
+    }
+
+    state.stop_flow(&flow_id).await.expect("stop_flow failed");
+}
+
+/// Elements the publisher and the decoded output need on top of [`REQUIRED`].
+const REQUIRED_FOR_MEDIA: &[&str] = &[
+    "videotestsrc",
+    "x264enc",
+    "h264parse",
+    "rtph264pay",
+    "rtph264depay",
+    "avdec_h264",
+    "whipclientsink",
+    "fakesink",
+];
+
+/// Publish cycles, each on a new flow pipeline, session and publisher.
+const CYCLES: usize = 30;
+
+/// Decoded frames a cycle waits for.
+const FRAMES: usize = 10;
+
+/// What one POST of an offer carried to the endpoint and got back.
+struct Exchange {
+    offer: String,
+    status: StatusCode,
+    answer: String,
+}
+
+/// The buffers seen at one point between the publisher and the flow's sink.
+/// Times are milliseconds since the cycle started.
+struct Stage {
+    name: &'static str,
+    attached: AtomicBool,
+    buffers: AtomicU64,
+    first_ms: AtomicU64,
+    last_ms: AtomicU64,
+    /// The probes that count, to remove them again.
+    probes: Mutex<Vec<(gst::glib::WeakRef<gst::Pad>, gst::PadProbeId)>>,
+}
+
+impl Stage {
+    fn new(name: &'static str) -> Arc<Stage> {
+        Arc::new(Stage {
+            name,
+            attached: AtomicBool::new(false),
+            buffers: AtomicU64::new(0),
+            first_ms: AtomicU64::new(u64::MAX),
+            last_ms: AtomicU64::new(0),
+            probes: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Count `buffers` seen now. Runs inside pad probes: a clock read and
+    /// atomics only.
+    fn hit(&self, epoch: Instant, buffers: u64) {
+        let now = epoch.elapsed().as_millis() as u64;
+        self.buffers.fetch_add(buffers, Ordering::Relaxed);
+        self.first_ms.fetch_min(now, Ordering::Relaxed);
+        self.last_ms.store(now, Ordering::Relaxed);
+    }
+
+    /// Count every buffer that passes `pad`, once however often the pad is
+    /// given. The probe holds the counter and nothing of GStreamer's.
+    fn watch(self: &Arc<Self>, epoch: Instant, pad: &gst::Pad) {
+        let mut probes = self.probes.lock().unwrap();
+        if probes
+            .iter()
+            .any(|(watched, _)| watched.upgrade().as_ref() == Some(pad))
+        {
+            return;
+        }
+        let stage = self.clone();
+        let probe = pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_pad, info| {
+                let buffers = match &info.data {
+                    Some(gst::PadProbeData::BufferList(list)) => list.len() as u64,
+                    _ => 1,
+                };
+                stage.hit(epoch, buffers);
+                gst::PadProbeReturn::Ok
+            },
+        );
+        if let Some(probe) = probe {
+            probes.push((pad.downgrade(), probe));
+            self.attached.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Remove the probes from the pads that are still there.
+    fn unwatch(&self) {
+        for (pad, probe) in self.probes.lock().unwrap().drain(..) {
+            if let Some(pad) = pad.upgrade() {
+                pad.remove_probe(probe);
+            }
+        }
+    }
+
+    /// [`Stage::watch`] on the element's static pad `name`, if it has one.
+    fn watch_static(self: &Arc<Self>, epoch: Instant, element: &gst::Element, name: &str) {
+        if let Some(pad) = element.static_pad(name) {
+            self.watch(epoch, &pad);
+        }
+    }
+
+    fn line(&self) -> String {
+        let name = self.name;
+        if !self.attached.load(Ordering::Relaxed) {
+            return format!("{name}: not watched, no probe was attached");
+        }
+        match self.buffers.load(Ordering::Relaxed) {
+            0 => format!("{name}: no buffer"),
+            buffers => format!(
+                "{name}: {buffers} buffer(s), first at {} ms, last at {} ms",
+                self.first_ms.load(Ordering::Relaxed),
+                self.last_ms.load(Ordering::Relaxed)
+            ),
+        }
+    }
+}
+
+/// Elements a failing cycle reads properties from, held weakly.
+#[derive(Clone, Default)]
+struct Elements(Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>>);
+
+impl Elements {
+    fn add(&self, element: &gst::Element) {
+        let mut elements = self.0.lock().unwrap();
+        if !elements
+            .iter()
+            .any(|known| known.upgrade().as_ref() == Some(element))
+        {
+            elements.push(element.downgrade());
+        }
+    }
+
+    /// Those that are still there.
+    fn live(&self) -> Vec<gst::Element> {
+        let elements = self.0.lock().unwrap();
+        elements
+            .iter()
+            .filter_map(|known| known.upgrade())
+            .collect()
+    }
+}
+
+/// Call `f` on every element in `root`, now and as it grows. An element added
+/// may be a bin that already holds its children, so those are walked too. `f`
+/// may see an element more than once.
+fn for_each_element(root: &gst::Bin, f: impl Fn(&gst::Element) + Send + Sync + 'static) {
+    fn walk(bin: &gst::Bin, f: &impl Fn(&gst::Element)) {
+        let mut iter = bin.iterate_recurse();
+        while let Err(gst::IteratorError::Resync) = iter.foreach(|element| f(&element)) {
+            iter.resync();
+        }
+    }
+    let f = Arc::new(f);
+    let added = f.clone();
+    root.connect("deep-element-added", false, move |values| {
+        let element = values.get(2).and_then(|v| v.get::<gst::Element>().ok())?;
+        added(&element);
+        if let Some(bin) = element.downcast_ref::<gst::Bin>() {
+            walk(bin, added.as_ref());
+        }
+        None
+    });
+    walk(root, f.as_ref());
+}
+
+/// The value of the property `name` as text, or that the element has none.
+fn property_text(element: &gst::Element, name: &str) -> String {
+    if element.find_property(name).is_none() {
+        return "absent".to_string();
+    }
+    element
+        .property_value(name)
+        .serialize()
+        .map_or_else(|_| "unreadable".to_string(), |value| value.to_string())
+}
+
+/// One cycle's [`Stage`]s, in the order media passes them.
+struct Stages {
+    epoch: Instant,
+    encoded: Arc<Stage>,
+    publisher_sink: Arc<Stage>,
+    wire_out: Arc<Stage>,
+    wire_in: Arc<Stage>,
+    jitterbuffer_in: Arc<Stage>,
+    jitterbuffer_out: Arc<Stage>,
+    webrtcbin: Arc<Stage>,
+    appsink: Arc<Stage>,
+    appsrc: Arc<Stage>,
+    depayloaded: Arc<Stage>,
+    decoder_in: Arc<Stage>,
+    decoded: Arc<Stage>,
+    flow_sink: Arc<Stage>,
+    publisher_webrtcbins: Elements,
+    session_webrtcbins: Elements,
+    session_jitterbuffers: Elements,
+}
+
+impl Stages {
+    fn new() -> Stages {
+        Stages {
+            epoch: Instant::now(),
+            encoded: Stage::new("publisher: x264enc out (frames)"),
+            publisher_sink: Stage::new("publisher: into whipclientsink (frames)"),
+            wire_out: Stage::new("publisher: into nicesink (packets, DTLS and RTCP included)"),
+            wire_in: Stage::new("session: nicesrc out (packets, DTLS and RTCP included)"),
+            jitterbuffer_in: Stage::new("session: into rtpjitterbuffer (RTP packets)"),
+            jitterbuffer_out: Stage::new("session: rtpjitterbuffer out (RTP packets)"),
+            webrtcbin: Stage::new("session: webrtcbin out (RTP packets)"),
+            appsink: Stage::new("session: into the appsink (RTP packets)"),
+            appsrc: Stage::new("slot: appsrc into decodebin (RTP packets)"),
+            depayloaded: Stage::new("slot: depayloader out"),
+            decoder_in: Stage::new("slot: into the video decoder"),
+            decoded: Stage::new("slot: decodebin video out (frames)"),
+            flow_sink: Stage::new("flow: fakesink (frames)"),
+            publisher_webrtcbins: Elements::default(),
+            session_webrtcbins: Elements::default(),
+            session_jitterbuffers: Elements::default(),
+        }
+    }
+
+    fn all(&self) -> [&Arc<Stage>; 13] {
+        [
+            &self.encoded,
+            &self.publisher_sink,
+            &self.wire_out,
+            &self.wire_in,
+            &self.jitterbuffer_in,
+            &self.jitterbuffer_out,
+            &self.webrtcbin,
+            &self.appsink,
+            &self.appsrc,
+            &self.depayloaded,
+            &self.decoder_in,
+            &self.decoded,
+            &self.flow_sink,
+        ]
+    }
+
+    /// Watch what `whipclientsink` sends. Its `webrtcbin` is in a pipeline of
+    /// the session's own, announced before the `webrtcbin` is added to it.
+    fn watch_publisher(&self, whipclientsink: &gst::Element) {
+        let epoch = self.epoch;
+        let wire_out = self.wire_out.clone();
+        let webrtcbins = self.publisher_webrtcbins.clone();
+        whipclientsink.connect("consumer-pipeline-created", false, move |values| {
+            let pipeline = values.get(2).and_then(|v| v.get::<gst::Pipeline>().ok())?;
+            let wire_out = wire_out.clone();
+            let webrtcbins = webrtcbins.clone();
+            for_each_element(pipeline.upcast_ref(), move |element| {
+                let Some(factory) = element.factory() else {
+                    return;
+                };
+                if factory.name() == "nicesink" {
+                    wire_out.watch_static(epoch, element, "sink");
+                } else if factory.name() == "webrtcbin" {
+                    webrtcbins.add(element);
+                }
+            });
+            None
+        });
+    }
+
+    /// Watch the slot's chain in the flow pipeline, before anything is in it.
+    fn watch_slot(&self, appsrc: &gst::Element, decodebin: &gst::Element) {
+        let epoch = self.epoch;
+        self.appsrc.watch_static(epoch, appsrc, "src");
+
+        let decoded = self.decoded.clone();
+        decodebin.connect_pad_added(move |_, pad| {
+            if pad.direction() == gst::PadDirection::Src {
+                decoded.watch(epoch, pad);
+            }
+        });
+
+        // What decodebin plugs, to tell a stop in the depayloader or parser
+        // from one in the decoder.
+        let depayloaded = self.depayloaded.clone();
+        let decoder_in = self.decoder_in.clone();
+        if let Some(bin) = decodebin.downcast_ref::<gst::Bin>() {
+            bin.connect_element_added(move |_, element| {
+                let Some(factory) = element.factory() else {
+                    return;
+                };
+                let Some(klass) = factory.metadata(gst::ELEMENT_METADATA_KLASS) else {
+                    return;
+                };
+                if klass.contains("Depayloader") {
+                    depayloaded.watch_static(epoch, element, "src");
+                } else if klass.contains("Decoder") && klass.contains("Video") {
+                    decoder_in.watch_static(epoch, element, "sink");
+                }
+            });
+        }
+    }
+
+    /// Watch a session's pipeline. Called before the publisher has its answer,
+    /// so no media has reached the session yet.
+    fn watch_session(&self, session: &gst::Pipeline) {
+        let epoch = self.epoch;
+
+        let appsink = self.appsink.clone();
+        session.connect_element_added(move |_, element| {
+            if element.factory().is_some_and(|f| f.name() == "appsink") {
+                appsink.watch_static(epoch, element, "sink");
+            }
+        });
+
+        // The jitterbuffer is added when the first RTP packet arrives.
+        let wire_in = self.wire_in.clone();
+        let jitterbuffer_in = self.jitterbuffer_in.clone();
+        let jitterbuffer_out = self.jitterbuffer_out.clone();
+        let jitterbuffers = self.session_jitterbuffers.clone();
+        for_each_element(session.upcast_ref(), move |element| {
+            let Some(factory) = element.factory() else {
+                return;
+            };
+            if factory.name() == "nicesrc" {
+                wire_in.watch_static(epoch, element, "src");
+            } else if factory.name() == "rtpjitterbuffer" {
+                jitterbuffer_in.watch_static(epoch, element, "sink");
+                jitterbuffer_out.watch_static(epoch, element, "src");
+                jitterbuffers.add(element);
+            }
+        });
+
+        for element in session.iterate_recurse().into_iter().flatten() {
+            if !element.factory().is_some_and(|f| f.name() == "webrtcbin") {
+                continue;
+            }
+            self.session_webrtcbins.add(&element);
+            let webrtcbin = self.webrtcbin.clone();
+            element.connect_pad_added(move |_, pad| {
+                if pad.direction() == gst::PadDirection::Src {
+                    webrtcbin.watch(epoch, pad);
+                }
+            });
+            for pad in element.src_pads() {
+                self.webrtcbin.watch(epoch, &pad);
+            }
+            // A webrtcbin with no src pad yet is watched from the first one.
+            self.webrtcbin.attached.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Remove every probe, before the pipelines they are on are stopped.
+    fn unwatch(&self) {
+        for stage in self.all() {
+            stage.unwatch();
+        }
+    }
+
+    /// The connection states of both `webrtcbin`s and the statistics of the
+    /// session's jitterbuffer, one line each.
+    fn properties(&self) -> String {
+        let mut lines = String::new();
+        for (side, webrtcbins) in [
+            ("publisher", &self.publisher_webrtcbins),
+            ("session", &self.session_webrtcbins),
+        ] {
+            let webrtcbins = webrtcbins.live();
+            if webrtcbins.is_empty() {
+                let _ = writeln!(lines, "  {side} webrtcbin: none found");
+            }
+            for webrtcbin in webrtcbins {
+                let _ = writeln!(
+                    lines,
+                    "  {side} webrtcbin: ice-connection-state {}, connection-state {}",
+                    property_text(&webrtcbin, "ice-connection-state"),
+                    property_text(&webrtcbin, "connection-state")
+                );
+            }
+        }
+        let jitterbuffers = self.session_jitterbuffers.live();
+        if jitterbuffers.is_empty() {
+            lines.push_str("  session rtpjitterbuffer: none found\n");
+        }
+        for jitterbuffer in jitterbuffers {
+            let name = jitterbuffer.name();
+            let stats = jitterbuffer.find_property("stats").and_then(|_| {
+                let value = jitterbuffer.property_value("stats");
+                value.get::<gst::Structure>().ok()
+            });
+            let _ = match stats {
+                Some(stats) => writeln!(lines, "  session {name}: {stats:?}"),
+                None => writeln!(lines, "  session {name}: stats absent"),
+            };
+        }
+        lines
+    }
+
+    /// The stages that counted nothing.
+    fn silent(&self) -> Vec<&'static str> {
+        self.all()
+            .into_iter()
+            .filter(|stage| stage.buffers.load(Ordering::Relaxed) == 0)
+            .map(|stage| stage.name)
+            .collect()
+    }
+}
+
+/// Note when the WHIP Input says a session ended, and why.
+fn note_ended_sessions(events: &mut Receiver<StromEvent>, epoch: Instant, ended: &mut Vec<String>) {
+    loop {
+        match events.try_recv() {
+            Ok(StromEvent::WhipSessionEnded {
+                session_id, reason, ..
+            }) => ended.push(format!(
+                "session {session_id}: {reason:?}, seen at {} ms",
+                epoch.elapsed().as_millis()
+            )),
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(missed)) => ended.push(format!("{missed} event(s) missed")),
+            Err(_) => break,
+        }
+    }
+}
+
+/// Where the cycle's media stopped, and what was still there when it did.
+fn stall_report(tap: &Tap, stages: &Stages, publisher: &gst::Pipeline, ended: &[String]) -> String {
+    let mut report = format!(
+        "stages, {} ms into the cycle:\n",
+        stages.epoch.elapsed().as_millis()
+    );
+    for stage in stages.all() {
+        let _ = writeln!(report, "  {}", stage.line());
+    }
+    report.push_str(&stages.properties());
+    let _ = writeln!(
+        report,
+        "  publisher pipeline: {:?}, pending {:?}",
+        publisher.current_state(),
+        publisher.pending_state()
+    );
+
+    let manager = tap.app.whip_session_manager();
+    match manager.get_endpoint_config(&tap.endpoint_id) {
+        Some(config) => {
+            match config.pipeline_weak.upgrade() {
+                Some(flow) => {
+                    let _ = writeln!(
+                        report,
+                        "  flow pipeline: {:?}, pending {:?}",
+                        flow.current_state(),
+                        flow.pending_state()
+                    );
+                }
+                None => report.push_str("  flow pipeline: gone\n"),
+            }
+            if let Some(appsrc) = config.slot_video_appsrcs.first() {
+                let _ = writeln!(
+                    report,
+                    "  slot appsrc: {} buffer(s) queued",
+                    appsrc.current_level_buffers()
+                );
+            }
+            for decodebin in config.slot_decodebins.iter().flatten() {
+                if let Some(decodebin) = decodebin.element.upgrade() {
+                    let _ = writeln!(
+                        report,
+                        "  slot decodebin: {:?}, pending {:?}",
+                        decodebin.current_state(),
+                        decodebin.pending_state()
+                    );
+                }
+            }
+        }
+        None => report.push_str("  endpoint: not registered\n"),
+    }
+
+    let sessions = manager.sessions_for_endpoint(&tap.endpoint_id);
+    if sessions.is_empty() {
+        report.push_str("  live sessions: none\n");
+    }
+    for session in sessions {
+        let _ = writeln!(
+            report,
+            "  live session {} on slot {}: {:?}, pending {:?}",
+            session.resource_id,
+            session.slot,
+            session.pipeline.current_state(),
+            session.pipeline.pending_state()
+        );
+    }
+    if ended.is_empty() {
+        report.push_str("  ended sessions: none\n");
+    }
+    for line in ended {
+        let _ = writeln!(report, "  ended {line}");
+    }
+    report
+}
+
+/// What the middleware and the cycles share.
+struct Tap {
+    app: AppState,
+    endpoint_id: String,
+    /// Every offer posted to the endpoint, with its answer.
+    seen: Mutex<Vec<Exchange>>,
+    /// The running cycle's counters.
+    stages: Mutex<Option<Arc<Stages>>>,
+}
+
+/// `offer` with VP8 added to its video section, as the preferred codec.
+fn add_vp8(offer: &str) -> String {
+    let mut lines: Vec<String> = offer.lines().map(str::to_string).collect();
+    let video = lines
+        .iter()
+        .position(|line| line.starts_with("m=video "))
+        .expect("the offer has video");
+    let end = lines[video + 1..]
+        .iter()
+        .position(|line| line.starts_with("m="))
+        .map_or(lines.len(), |index| video + 1 + index);
+    let payload = (96..=127)
+        .find(|pt| !offer.contains(&format!("a=rtpmap:{pt} ")))
+        .expect("a free payload type");
+    lines.insert(end, format!("a=rtpmap:{payload} VP8/90000"));
+    // "m=video <port> <proto> <payload type> ..."
+    let mut media: Vec<String> = lines[video].split(' ').map(str::to_string).collect();
+    media.insert(3, payload.to_string());
+    lines[video] = media.join(" ");
+    lines.join("\r\n") + "\r\n"
+}
+
+/// Add VP8 to every offer on its way to the endpoint, and record the exchange.
+/// A session the offer made is watched before its answer goes back.
+async fn offer_vp8_too(tap: Arc<Tap>, request: Request<Body>, next: Next) -> Response {
+    if request.method() != Method::POST || !request.uri().path().starts_with("/whip/") {
+        return next.run(request).await;
+    }
+    let (mut parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("request body");
+    let offer = add_vp8(&String::from_utf8_lossy(&body));
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let response = next
+        .run(Request::from_parts(parts, Body::from(offer.clone())))
+        .await;
+
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("response body");
+    if parts.status == StatusCode::CREATED {
+        let stages = tap.stages.lock().unwrap().clone();
+        if let Some(stages) = stages {
+            let manager = tap.app.whip_session_manager();
+            for session in manager.sessions_for_endpoint(&tap.endpoint_id) {
+                stages.watch_session(&session.pipeline);
+            }
+        }
+    }
+    tap.seen.lock().unwrap().push(Exchange {
+        offer,
+        status: parts.status,
+        answer: String::from_utf8_lossy(&body).into_owned(),
+    });
+    Response::from_parts(parts, Body::from(body))
+}
+
+/// Await `future`, or fail naming it.
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within 30 s"))
+}
+
+/// A WHIP publisher: H.264 from a test source into `whipclientsink`.
+fn start_publisher(url: &str, stages: &Stages) -> gst::Pipeline {
+    let publisher = gst::parse::launch(
+        "videotestsrc is-live=true ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 \
+         ! x264enc name=enc tune=zerolatency key-int-max=15 bframes=0 speed-preset=ultrafast \
+         ! h264parse name=parse ! whipclientsink name=pub",
+    )
+    .expect("publisher pipeline")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let sink = publisher.by_name("pub").unwrap();
+    sink.set_property("stun-server", None::<&str>);
+    sink.property::<gst::glib::Object>("signaller")
+        .set_property("whip-endpoint", url);
+    stages.watch_publisher(&sink);
+    let encoder = publisher.by_name("enc").unwrap();
+    stages.encoded.watch_static(stages.epoch, &encoder, "src");
+    let parser = publisher.by_name("parse").unwrap();
+    stages
+        .publisher_sink
+        .watch_static(stages.epoch, &parser, "src");
+    publisher
+        .set_state(gst::State::Playing)
+        .expect("publisher plays");
+    publisher
+}
+
+/// [`whip_flow`] with decoding on and its video going into a `fakesink`.
+fn decoding_flow(endpoint_id: &str) -> Flow {
+    let mut flow = whip_flow(endpoint_id);
+    flow.blocks[0]
+        .properties
+        .insert("decode".to_string(), PropertyValue::Bool(true));
+    flow.elements.push(Element {
+        id: "sink".to_string(),
+        element_type: "fakesink".to_string(),
+        properties: [
+            ("async".to_string(), PropertyValue::Bool(false)),
+            ("signal-handoffs".to_string(), PropertyValue::Bool(true)),
+        ]
+        .into_iter()
+        .collect(),
+        position: [0.0, 0.0].into(),
+        pad_properties: HashMap::new(),
+    });
+    flow.links.push(Link {
+        from: format!("{BLOCK_ID}:video_out"),
+        to: "sink:sink".to_string(),
+    });
+    flow
+}
+
+/// Start the flow, publish to it until decoded video leaves the block, and take
+/// both down again.
+async fn publish_once(
+    state: &common::state::TestState,
+    flow_id: FlowId,
+    endpoint_id: &str,
+    url: String,
+    tap: &Tap,
+    progress: &Progress,
+    cycle: usize,
+) {
+    let stages = Arc::new(Stages::new());
+    *tap.stages.lock().unwrap() = Some(stages.clone());
+    let mut events = state.events().subscribe();
+    let mut ended = Vec::new();
+
+    progress.at(format!("cycle {cycle}: start_flow"));
+    within("start_flow", state.start_flow(&flow_id))
+        .await
+        .expect("start_flow failed");
+
+    let frames = Arc::new(AtomicUsize::new(0));
+    // The references into the flow are dropped before it stops.
+    let sink = {
+        let config = state
+            .whip_session_manager()
+            .get_endpoint_config(endpoint_id)
+            .expect("start_flow registers the endpoint");
+        let pipeline = config.pipeline_weak.upgrade().expect("the flow pipeline");
+        let appsrc = config.slot_video_appsrcs.first().expect("slot appsrc");
+        let decodebin = config
+            .slot_decodebins
+            .first()
+            .and_then(|slot| slot.first())
+            .and_then(|decodebin| decodebin.element.upgrade())
+            .expect("the slot's video decodebin");
+        stages.watch_slot(appsrc.upcast_ref(), &decodebin);
+        pipeline.by_name("sink").expect("the flow's sink")
+    };
+    let counter = frames.clone();
+    let flow_sink = stages.flow_sink.clone();
+    let epoch = stages.epoch;
+    stages.flow_sink.attached.store(true, Ordering::Relaxed);
+    sink.connect("handoff", false, move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        flow_sink.hit(epoch, 1);
+        None
+    });
+
+    progress.at(format!("cycle {cycle}: publisher start"));
+    let publisher_stages = stages.clone();
+    let publisher = within(
+        "publisher start",
+        tokio::task::spawn_blocking(move || start_publisher(&url, &publisher_stages)),
+    )
+    .await
+    .expect("publisher start panicked");
+
+    progress.at(format!("cycle {cycle}: waiting for decoded video"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while frames.load(Ordering::Relaxed) < FRAMES && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        note_ended_sessions(&mut events, stages.epoch, &mut ended);
+    }
+
+    {
+        let seen = tap.seen.lock().unwrap();
+        let exchange = seen
+            .last()
+            .unwrap_or_else(|| panic!("cycle {cycle}: the publisher sent no offer"));
+        assert!(
+            exchange.offer.contains("VP8/90000") && exchange.offer.contains("H264/90000"),
+            "cycle {cycle}: not a VP8 + H.264 offer: {}",
+            exchange.offer
+        );
+        assert_eq!(
+            exchange.status,
+            StatusCode::CREATED,
+            "cycle {cycle}: {}",
+            exchange.answer
+        );
+        assert!(
+            exchange.answer.contains("H264/90000") && !exchange.answer.contains("VP8/90000"),
+            "cycle {cycle}: not answered with H.264 alone: {}",
+            exchange.answer
+        );
+    }
+    let decoded = frames.load(Ordering::Relaxed);
+    if decoded < FRAMES {
+        note_ended_sessions(&mut events, stages.epoch, &mut ended);
+        let report = stall_report(tap, &stages, &publisher, &ended);
+        let failure = format!(
+            "cycle {cycle}: {decoded} decoded frame(s) left the WHIP Input in 30 s, \
+             wanted {FRAMES}\n{report}"
+        );
+        let _ = writeln!(std::io::stderr(), "{failure}");
+        panic!("{failure}");
+    }
+    // A probe that stopped matching would name the wrong stage in a failure.
+    let silent = stages.silent();
+    assert!(
+        silent.is_empty(),
+        "cycle {cycle}: video got through, but nothing was counted at {silent:?}\n{}",
+        stall_report(tap, &stages, &publisher, &ended)
+    );
+    let caps = sink
+        .static_pad("sink")
+        .and_then(|pad| pad.current_caps())
+        .expect("the sink negotiated");
+    assert!(
+        caps.structure(0).is_some_and(|s| s.has_name("video/x-raw")),
+        "cycle {cycle}: not decoded video: {caps}"
+    );
+    drop(sink);
+    stages.unwatch();
+
+    progress.at(format!("cycle {cycle}: publisher stop"));
+    within(
+        "publisher stop",
+        tokio::task::spawn_blocking(move || publisher.set_state(gst::State::Null)),
+    )
+    .await
+    .expect("publisher stop panicked")
+    .expect("publisher stops");
+
+    progress.at(format!("cycle {cycle}: stop_flow"));
+    within("stop_flow", state.stop_flow(&flow_id))
+        .await
+        .expect("stop_flow failed");
+}
+
+#[test]
+fn an_offer_with_vp8_and_h264_gives_decoded_video() {
+    gst::init().expect("gstreamer init");
+    common::init_static_plugins();
+    if !common::plugins_available(REQUIRED) || !common::plugins_available(REQUIRED_FOR_MEDIA) {
+        return;
+    }
+    // The cycles take far longer than `run_bounded` allows one scenario.
+    run_within(Duration::from_secs(600), |progress| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let endpoint_id = "codec-mixed";
+            let state = common::state::new();
+            let flow = decoding_flow(endpoint_id);
+            let flow_id = flow.id;
+            state.upsert_flow(flow).await.expect("upsert_flow failed");
+
+            let tap = Arc::new(Tap {
+                app: state.app(),
+                endpoint_id: endpoint_id.to_string(),
+                seen: Mutex::new(Vec::new()),
+                stages: Mutex::new(None),
+            });
+            let recorder = tap.clone();
+            let router: Router = strom::create_app_with_state(state.app()).await;
+            let app = router.layer(middleware::from_fn(
+                move |request: Request<Body>, next: Next| {
+                    offer_vp8_too(recorder.clone(), request, next)
+                },
+            ));
+            let port = common::listener_port();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .expect("listen");
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let url = format!("http://127.0.0.1:{port}/whip/{endpoint_id}");
+
+            for cycle in 0..CYCLES {
+                publish_once(
+                    &state,
+                    flow_id,
+                    endpoint_id,
+                    url.clone(),
+                    &tap,
+                    progress,
+                    cycle,
+                )
+                .await;
+            }
+        });
+    });
+}

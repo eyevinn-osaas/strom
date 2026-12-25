@@ -15,15 +15,30 @@
 //! `player::lane`): a second lane fetched and decoded at the next clip's in
 //! point, shown from the tick on which the queue started that clip.
 
+use super::super::audio::TrackMask;
 use super::super::grid::FrameGrid;
 use super::switch::{OpenedSource, Switch};
 use super::{
-    lock, ramp_view, travel, Anchor, Applied, Bounds, Command, CommandError, EndAction, Region,
-    ReplayTimeline, MAX_SPEED,
+    clip_fade_ms, clip_track_mask, lock, ramp_view, travel, Anchor, Applied, Bounds, Command,
+    CommandError, EndAction, Region, ReplayTimeline, MAX_SPEED,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
-use strom_types::replay::{ReplayCause, ReplayEventKind, MAX_QUEUE_LEN};
+use strom_types::replay::{ReplayCause, ReplayEventKind, ReplayTransition, MAX_QUEUE_LEN};
+
+/// How far ahead [`ReplayTimeline::audio_line`] looks for the clip's end.
+const AHEAD_NS: i64 = 10_000_000_000;
+
+/// What the audio transitions need to know about the group at a tick.
+pub struct AudioLine {
+    /// The cue held.
+    pub region: Option<Region>,
+    /// The clip queued next.
+    pub next: Option<Arc<QueueItem>>,
+    /// The running time at which the cue's play reaches its out, when it does
+    /// so within [`AHEAD_NS`].
+    pub ends_at: Option<i64>,
+}
 
 /// A clip in the queue, its times resolved on the group's axis.
 #[derive(Clone)]
@@ -39,6 +54,12 @@ pub struct QueueItem {
     pub client_ref: Option<String>,
     /// The angle that shows another source for this clip, and that source.
     pub source: Option<(String, OpenedSource)>,
+    /// The clip's own audio tracks; `None` = the group's choice.
+    pub tracks: Option<TrackMask>,
+    /// The audio transition into this clip.
+    pub transition: Option<ReplayTransition>,
+    /// Its audio fade-out, ms; 0 = none.
+    pub fade_out_ms: i64,
 }
 
 impl std::fmt::Debug for QueueItem {
@@ -50,6 +71,7 @@ impl std::fmt::Debug for QueueItem {
             .field("speed", &self.speed)
             .field("client_ref", &self.client_ref)
             .field("block", &self.source.as_ref().map(|(b, _)| b))
+            .field("tracks", &self.tracks)
             .finish()
     }
 }
@@ -169,6 +191,9 @@ impl ReplayTimeline {
                     start: next.start.max(b.start),
                     end: next.end,
                     end_action: next.end_action,
+                    tracks: next.tracks,
+                    fade_in_ms: 0,
+                    fade_out_ms: next.fade_out_ms,
                 }),
                 live: false,
                 catch_up: false,
@@ -194,6 +219,34 @@ impl ReplayTimeline {
         }
     }
 
+    /// The cue, the clip queued and when the cue's out is reached, as of
+    /// `rt`. Call after [`Self::cursor_tick`] for the same `rt`. `None` for a
+    /// follower, which has no clips of its own.
+    pub fn audio_line(&self, rt: i64) -> Option<AudioLine> {
+        if self.following().is_some() {
+            return None;
+        }
+        let b = self.bounds()?;
+        let a = lock(&self.anchor);
+        let ends_at = a.region.and_then(|r| {
+            let grows = r.end > b.end && self.growing(&b);
+            let end = if grows { r.end } else { r.end.min(b.end) };
+            let from = a.tai.unwrap_or(b.start);
+            crossing(
+                &a,
+                rt.saturating_add(AHEAD_NS),
+                from,
+                end.max(r.start.max(b.start) + 1),
+            )
+        });
+        let next = lock(&self.queue).items.front().cloned();
+        Some(AudioLine {
+            region: a.region,
+            next,
+            ends_at,
+        })
+    }
+
     /// `clip` starts: the group's range from here on, with the media of the
     /// source it brings. What the clip before brought and no angle came to
     /// show leaves the range.
@@ -217,24 +270,33 @@ impl ReplayTimeline {
     /// that plays then (0: none). A player shows the lane it prepared for a
     /// clip from the first tick that clip plays on.
     pub fn cursor_item(&self, rt: i64) -> Option<(i64, u64)> {
-        self.cursor_item_speed(rt).map(|(t, i, _)| (t, i))
+        self.cursor_tick(rt).map(|(t, i, _, _)| (t, i))
     }
 
-    /// [`Self::cursor_item`], and the speed at `rt` too.
-    pub fn cursor_item_speed(&self, rt: i64) -> Option<(i64, u64, f64)> {
+    /// [`Self::cursor_item`], and the speed and the audio tracks heard at
+    /// `rt` too: those of the clip playing then, else the group's choice.
+    pub fn cursor_tick(&self, rt: i64) -> Option<(i64, u64, f64, TrackMask)> {
         // A follower shows its leader's cursor, and has no queue of its own.
+        // It has no clip either: its own `audio` choice applies.
         if self.following().is_some() {
-            return self.cursor_tai(rt).map(|(t, s)| (t, 0, s));
+            return self
+                .cursor_tai(rt)
+                .map(|(t, s)| (t, 0, s, self.audio_track_mask()));
         }
         let b = self.bounds()?;
         let mut a = lock(&self.anchor);
         let (t, speed) = self.advance(&mut a, rt, &b);
         let q = lock(&self.queue);
-        let seq = match &q.before {
-            Some((prev, seq)) if rt < a.rt && rt >= prev.rt => *seq,
-            _ => q.current_seq(),
+        let (seq, region) = match &q.before {
+            Some((prev, seq)) if rt < a.rt && rt >= prev.rt => (*seq, prev.region),
+            _ => (q.current_seq(), a.region),
         };
-        Some((t, seq, speed))
+        drop(q);
+        drop(a);
+        let tracks = region
+            .and_then(|r| r.tracks)
+            .unwrap_or_else(|| self.audio_track_mask());
+        Some((t, seq, speed, tracks))
     }
 
     /// The cursor now, and the queued clip playing.
@@ -282,8 +344,17 @@ impl ReplayTimeline {
                 speed,
                 end_action,
                 replace,
+                audio_tracks,
+                transition,
+                fade_out_ms,
                 ..
             } => {
+                let tracks = clip_track_mask("cue_next", audio_tracks.as_deref())?;
+                if let Some(t) = &transition {
+                    t.validate()
+                        .map_err(|e| CommandError::Invalid(format!("cue_next: {}", e)))?;
+                }
+                let fade_out_ms = clip_fade_ms("cue_next", "fade_out_ms", fade_out_ms)?;
                 let speed = speed.unwrap_or(1.0);
                 if !speed.is_finite() || speed <= 0.0 || speed > MAX_SPEED {
                     return Err(CommandError::Invalid(format!(
@@ -321,6 +392,9 @@ impl ReplayTimeline {
                         end_action: end_action.unwrap_or_default(),
                         client_ref: client_ref.clone(),
                         source,
+                        tracks,
+                        transition,
+                        fade_out_ms,
                     },
                     replace.unwrap_or(false),
                 ))

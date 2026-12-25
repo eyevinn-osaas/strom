@@ -15,6 +15,7 @@ use crate::sharing::ChannelRegistry;
 use crate::storage::{JsonFileStorage, Storage};
 use crate::system_monitor::{SystemMonitor, ThreadCpuSampler};
 use crate::thread_registry::ThreadRegistry;
+use crate::turn_credentials::TurnAuth;
 use crate::whep_registry::WhepRegistry;
 use crate::whip_registry::WhipRegistry;
 use crate::whip_session_manager::WhipSessionManager;
@@ -113,6 +114,8 @@ struct AppStateInner {
     ice_servers: Vec<String>,
     /// ICE transport policy for WebRTC connections ("all" or "relay")
     ice_transport_policy: String,
+    /// Mints TURN credentials. `None` until main configures a secret.
+    turn_auth: parking_lot::RwLock<Option<TurnAuth>>,
     /// Flows pending save (debounced to avoid excessive disk writes)
     pending_saves: RwLock<HashSet<FlowId>>,
     /// Handle for reloading the tracing EnvFilter at runtime
@@ -194,15 +197,16 @@ impl AppState {
                 thread_cpu_sampler: parking_lot::Mutex::new(ThreadCpuSampler::new()),
                 process_thread_sampler: parking_lot::Mutex::new(ProcessThreadSampler::new()),
                 channel_registry: ChannelRegistry::new(),
-                discovery: DiscoveryService::new(events, sap_multicast_addresses.clone()),
+                discovery: DiscoveryService::new(events.clone(), sap_multicast_addresses.clone()),
                 ptp_monitor: PtpMonitor::new(),
                 media_path: media_path.into(),
                 media_downloads: Arc::new(crate::media_download::MediaDownloads::new()),
                 whep_registry: WhepRegistry::new(),
                 whip_registry: WhipRegistry::new(),
-                whip_session_manager: Arc::new(WhipSessionManager::new()),
+                whip_session_manager: Arc::new(WhipSessionManager::with_events(events)),
                 ice_servers,
                 ice_transport_policy,
+                turn_auth: parking_lot::RwLock::new(None),
                 pending_saves: RwLock::new(HashSet::new()),
                 log_reload_handle: parking_lot::Mutex::new(None),
                 default_log_filter: parking_lot::Mutex::new("info".to_string()),
@@ -374,6 +378,28 @@ impl AppState {
     /// Get the configured ICE transport policy for WebRTC.
     pub fn ice_transport_policy(&self) -> &str {
         &self.inner.ice_transport_policy
+    }
+
+    /// Set what mints TURN credentials. Called once from main after the
+    /// configuration is loaded.
+    pub fn set_turn_auth(&self, turn_auth: Option<TurnAuth>) {
+        *self.inner.turn_auth.write() = turn_auth;
+    }
+
+    /// What mints TURN credentials, if a secret is configured.
+    pub fn turn_auth(&self) -> Option<TurnAuth> {
+        self.inner.turn_auth.read().clone()
+    }
+
+    /// The ICE servers to build a flow with: the configured list, with fresh
+    /// server credentials on TURN URLs that have none, if a secret is set.
+    pub fn pipeline_ice_servers(&self) -> Vec<String> {
+        match self.turn_auth() {
+            Some(auth) => {
+                auth.pipeline_ice_servers(self.ice_servers(), std::time::SystemTime::now())
+            }
+            None => self.inner.ice_servers.clone(),
+        }
     }
 
     /// Set whether locally bound ports are reachable from outside. Called
@@ -1172,7 +1198,7 @@ impl AppState {
             &flow,
             self.inner.events.clone(),
             &self.inner.block_registry,
-            self.inner.ice_servers.clone(),
+            self.pipeline_ice_servers(),
             self.inner.ice_transport_policy.clone(),
             Some(self.inner.whip_registry.clone()),
             self.inner.media_path.clone(),
@@ -1377,6 +1403,7 @@ impl AppState {
                     for (endpoint_id, mut config) in configs {
                         config.pipeline_weak = manager.pipeline_weak();
                         config.endpoint_id = endpoint_id.clone();
+                        config.flow_id = *id;
                         info!(
                             "Registering WHIP endpoint config '{}' with session manager",
                             endpoint_id

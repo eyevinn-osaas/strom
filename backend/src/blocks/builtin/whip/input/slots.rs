@@ -545,7 +545,7 @@ pub fn build_whipserversrc(
 
     info!(
         "WHIP Input configured: endpoint_id='{}', stun={:?}, turn={:?}, ice_transport_policy={}, mode={:?}, decode={}, do_retransmission={}, drop_on_latency={}, max_sessions={} (whipserversrc created per-session)",
-        endpoint_id, stun_server, turn_server, ice_transport_policy, mode, decode, do_retransmission, drop_on_latency, max_sessions
+        endpoint_id, stun_server, turn_server.as_deref().map(crate::redact::url), ice_transport_policy, mode, decode, do_retransmission, drop_on_latency, max_sessions
     );
 
     // Register WHIP endpoint with the build context (port=0 placeholder, sessions get their own ports)
@@ -557,6 +557,7 @@ pub fn build_whipserversrc(
     ctx.register_whip_endpoint_config(
         endpoint_id,
         WhipEndpointConfig {
+            flow_id: Default::default(), // will be set by the manager
             instance_id: instance_id.to_string(),
             endpoint_id: String::new(), // will be set by the manager
             mode,

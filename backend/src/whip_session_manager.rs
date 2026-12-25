@@ -8,6 +8,7 @@
 //! via a background task that receives cleanup requests through an mpsc channel.
 
 use crate::blocks::DynamicWebrtcbinStore;
+use crate::events::EventBroadcaster;
 use crate::gst::keyframe_request::VideoDamage;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use strom_types::block::StreamMode;
+use strom_types::{FlowId, StromEvent, WhipSessionEndReason};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -37,6 +39,9 @@ pub struct SlotDecodebin {
 /// Stores everything needed to create a new whipserversrc for each session,
 /// including per-slot appsrc references for the media bridge.
 pub struct WhipEndpointConfig {
+    /// The flow the endpoint belongs to, set when the endpoint is registered.
+    /// Block ids are unique only within it.
+    pub flow_id: FlowId,
     pub instance_id: String,
     pub endpoint_id: String,
     pub mode: StreamMode,
@@ -723,6 +728,7 @@ impl WhipEndpointConfig {
 impl WhipEndpointConfig {
     pub(crate) fn for_tests(endpoint_id: &str, max_sessions: usize) -> Self {
         WhipEndpointConfig {
+            flow_id: FlowId::from_u128(0x1100),
             instance_id: "whip-input".to_string(),
             endpoint_id: endpoint_id.to_string(),
             mode: StreamMode::AudioVideo,
@@ -760,8 +766,10 @@ impl WhipEndpointConfig {
 pub struct SessionCleanupRequest {
     /// The internal port uniquely identifying the session
     pub port: u16,
-    /// Why the session is being cleaned up
+    /// Why the session is being cleaned up, for the log
     pub reason: String,
+    /// Why the session ended, as `WhipSessionEnded` reports it
+    pub end_reason: WhipSessionEndReason,
 }
 
 /// One stream of buffers, reduced to when its first and most recent buffer went
@@ -988,6 +996,11 @@ pub enum StallSide {
     /// chain, whatever the other medium does. Named so a reap of a seat whose
     /// audio still played says it was the video.
     MediumOutput(&'static str),
+    /// The publisher's audio stopped arriving while its video did not: a lost
+    /// microphone, or an audio track taken off the connection. Only
+    /// `reported_stall` gives this side, never `idle`, so it costs nobody a
+    /// seat: a reconnect would bring back the same ended track.
+    AudioIngress,
 }
 
 impl std::fmt::Display for StallSide {
@@ -996,6 +1009,9 @@ impl std::fmt::Display for StallSide {
             StallSide::Ingress => f.write_str("nothing arriving from the publisher"),
             StallSide::Output => {
                 f.write_str("still receiving, nothing usable leaving the slot's chain")
+            }
+            StallSide::AudioIngress => {
+                f.write_str("no audio arriving from the publisher while its video does")
             }
             StallSide::MediumOutput(medium) => write!(
                 f,
@@ -1134,6 +1150,20 @@ impl SessionActivity {
         self.ingress_audio.last() != 0
     }
 
+    /// How long this session has existed without a single buffer arriving from
+    /// the publisher, `None` once one has.
+    ///
+    /// This is the clock `idle` does not run: `idle` is `None` until the first
+    /// buffer. Counted from session creation (`ingress`'s epoch). Only the
+    /// inactivity watchdog reads it; `allocate_slot_or_take_over` reads `idle`
+    /// alone, so a silent session is never displaced by a new client.
+    pub fn no_media_for(&self) -> Option<Duration> {
+        if self.ingress.last() != 0 {
+            return None;
+        }
+        Some(self.ingress.epoch.elapsed())
+    }
+
     /// The slot's output counter, for comparing two readings a poll apart. A
     /// value that changed is a session that is still producing something;
     /// whether it produces every medium it sends is for `idle` to say.
@@ -1222,20 +1252,30 @@ impl SessionActivity {
         Some(idle)
     }
 
-    /// The stall the block's health reports, if this session has one: the side
-    /// that stopped, once `idle` is past `TAKEOVER_IDLE_THRESHOLD`.
+    /// The stall the block's health reports, if this session has one. Only a
+    /// session that has delivered audio is judged, as in takeover.
     ///
-    /// The bar is the one that lets a new client displace the session, so
-    /// health says "stalled" for exactly the seats the server would give away.
-    /// Like takeover it judges only a session that has delivered audio, and
-    /// reads `idle`, so a medium the publisher stopped on purpose is no stall.
+    /// Two cases:
+    /// - `idle` is past `TAKEOVER_IDLE_THRESHOLD`: the seats the server would
+    ///   give to a new client.
+    /// - Audio has been silent that much longer than video. The seat is alive,
+    ///   so takeover leaves it, but it is silent on air. A connected publisher
+    ///   sends audio several times a second even when muted or in DTX. Losing
+    ///   the transport stops both media together and is the first case.
+    ///
+    /// Video stopping on its own is not reported: a camera turned off or a
+    /// static screen share does that on purpose.
     pub fn reported_stall(&self) -> Option<StallSide> {
         if !self.has_delivered_audio() {
             return None;
         }
-        self.idle()
-            .filter(|(idle, _)| *idle >= TAKEOVER_IDLE_THRESHOLD)
-            .map(|(_, side)| side)
+        let (idle, side) = self.idle()?;
+        if idle >= TAKEOVER_IDLE_THRESHOLD {
+            return Some(side);
+        }
+        let audio = self.ingress_audio.since_last()?;
+        let video = self.ingress_video.since_last()?;
+        (audio.saturating_sub(video) >= TAKEOVER_IDLE_THRESHOLD).then_some(StallSide::AudioIngress)
     }
 }
 
@@ -1252,6 +1292,10 @@ struct WhipSession {
     endpoint_id: String,
     /// The slot index assigned to this session
     slot: usize,
+    /// The flow and block of the endpoint, kept here because the endpoint is
+    /// unregistered before the last sessions of a stopping flow are removed
+    flow_id: FlowId,
+    block_id: String,
     /// Set once the session is finished, by whichever path tears it down.
     /// Stops the session's inactivity watchdog thread and suppresses duplicate
     /// cleanup requests. Shared with the callbacks in `whip.rs`.
@@ -1317,6 +1361,8 @@ pub struct WhipSessionManager {
     /// ephemeral range and are recycled, so a mark that is never claimed must not
     /// poison a later, unrelated session that happens to be given the same port.
     pending_cleanup_ports: Mutex<HashMap<u16, Instant>>,
+    /// Where `WhipSessionStarted` and `WhipSessionEnded` are sent
+    events: EventBroadcaster,
 }
 
 /// How long a pending-cleanup mark stays valid. The window it has to cover is the
@@ -1387,7 +1433,13 @@ struct IdlestSession {
 }
 
 impl WhipSessionManager {
+    /// A manager whose session events nobody listens to.
     pub fn new() -> Self {
+        Self::with_events(EventBroadcaster::default())
+    }
+
+    /// A manager that reports session starts and ends on `events`.
+    pub fn with_events(events: EventBroadcaster) -> Self {
         let (cleanup_tx, cleanup_rx) = mpsc::unbounded_channel();
         Self {
             endpoints: RwLock::new(HashMap::new()),
@@ -1395,6 +1447,7 @@ impl WhipSessionManager {
             cleanup_tx,
             cleanup_rx: Mutex::new(Some(cleanup_rx)),
             pending_cleanup_ports: Mutex::new(HashMap::new()),
+            events,
         }
     }
 
@@ -1435,7 +1488,7 @@ impl WhipSessionManager {
             );
 
             // Try to find and remove the session by port
-            let removed = manager.remove_session_by_port(req.port);
+            let removed = manager.remove_session_by_port(req.port, req.end_reason);
 
             match removed {
                 Some((resource_id, element, session_pipeline, endpoint_id, _port, slot)) => {
@@ -1585,6 +1638,15 @@ impl WhipSessionManager {
             "WhipSessionManager: Registering session '{}' on port {} for endpoint '{}' (slot {})",
             resource_id, port, endpoint_id, slot
         );
+        let flow_id = config.flow_id;
+        let block_id = config.instance_id.clone();
+        let started = StromEvent::WhipSessionStarted {
+            flow_id,
+            block_id: block_id.clone(),
+            endpoint_id: endpoint_id.clone(),
+            session_id: resource_id.clone(),
+            slot,
+        };
         let mut sessions = self.sessions.write().unwrap();
         sessions.insert(
             resource_id,
@@ -1594,10 +1656,15 @@ impl WhipSessionManager {
                 session_pipeline,
                 endpoint_id,
                 slot,
+                flow_id,
+                block_id,
                 cleanup_sent,
                 activity,
             },
         );
+        // Sent under the sessions lock, so it cannot follow this session's
+        // `WhipSessionEnded`. Sending never blocks.
+        self.events.broadcast(started);
         true
     }
 
@@ -1685,6 +1752,7 @@ impl WhipSessionManager {
                     );
                     let _ = self.cleanup_tx.send(SessionCleanupRequest {
                         port: candidate.port,
+                        end_reason: WhipSessionEndReason::Displaced,
                         reason: format!(
                             "displaced by a new client after {} ms without usable media: {}",
                             idle_ms, side
@@ -1813,16 +1881,41 @@ impl WhipSessionManager {
         sessions.get(resource_id).map(|s| s.port)
     }
 
-    /// Remove a session and return (element, session_pipeline, endpoint_id, port, slot) for teardown.
+    /// Take a session out of the map. Every teardown path releases its session
+    /// here and nowhere else, which is what makes `WhipSessionEnded` go out
+    /// exactly once per session. Stops the session's watchdog.
+    fn release_session(
+        &self,
+        sessions: &mut HashMap<String, WhipSession>,
+        resource_id: &str,
+        reason: WhipSessionEndReason,
+    ) -> Option<WhipSession> {
+        let session = sessions.remove(resource_id)?;
+        session.cleanup_sent.store(true, Ordering::SeqCst);
+        self.events.broadcast(StromEvent::WhipSessionEnded {
+            flow_id: session.flow_id,
+            block_id: session.block_id.clone(),
+            endpoint_id: session.endpoint_id.clone(),
+            session_id: resource_id.to_string(),
+            slot: session.slot,
+            reason,
+        });
+        Some(session)
+    }
+
+    /// Remove a session on the client's WHIP DELETE and return
+    /// (element, session_pipeline, endpoint_id, port, slot) for teardown.
     pub fn remove_session(
         &self,
         resource_id: &str,
     ) -> Option<(gst::Element, gst::Pipeline, String, u16, usize)> {
         let mut sessions = self.sessions.write().unwrap();
-        sessions.remove(resource_id).map(|s| {
-            s.cleanup_sent.store(true, Ordering::SeqCst);
-            (s.element, s.session_pipeline, s.endpoint_id, s.port, s.slot)
-        })
+        self.release_session(
+            &mut sessions,
+            resource_id,
+            WhipSessionEndReason::ClientDelete,
+        )
+        .map(|s| (s.element, s.session_pipeline, s.endpoint_id, s.port, s.slot))
     }
 
     /// Remove a session by its internal port (reverse lookup for auto-cleanup).
@@ -1830,28 +1923,22 @@ impl WhipSessionManager {
     fn remove_session_by_port(
         &self,
         port: u16,
+        reason: WhipSessionEndReason,
     ) -> Option<(String, gst::Element, gst::Pipeline, String, u16, usize)> {
         let mut sessions = self.sessions.write().unwrap();
         let resource_id = sessions
             .iter()
             .find(|(_, s)| s.port == port)
-            .map(|(k, _)| k.clone());
-
-        if let Some(rid) = resource_id {
-            sessions.remove(&rid).map(|s| {
-                s.cleanup_sent.store(true, Ordering::SeqCst);
-                (
-                    rid,
-                    s.element,
-                    s.session_pipeline,
-                    s.endpoint_id,
-                    s.port,
-                    s.slot,
-                )
-            })
-        } else {
-            None
-        }
+            .map(|(k, _)| k.clone())?;
+        let s = self.release_session(&mut sessions, &resource_id, reason)?;
+        Some((
+            resource_id,
+            s.element,
+            s.session_pipeline,
+            s.endpoint_id,
+            s.port,
+            s.slot,
+        ))
     }
 
     /// Remove all sessions for a given endpoint (called during pipeline stop).
@@ -1867,12 +1954,15 @@ impl WhipSessionManager {
 
         let mut result = Vec::new();
         for resource_id in &resource_ids {
-            if let Some(session) = sessions.remove(resource_id) {
+            if let Some(session) = self.release_session(
+                &mut sessions,
+                resource_id,
+                WhipSessionEndReason::FlowStopped,
+            ) {
                 info!(
                     "WhipSessionManager: Removing session '{}' for endpoint '{}'",
                     resource_id, endpoint_id
                 );
-                session.cleanup_sent.store(true, Ordering::SeqCst);
                 result.push((session.session_pipeline, session.element));
             }
         }
@@ -2274,7 +2364,9 @@ mod tests {
         let manager = WhipSessionManager::new();
         let cleanup_sent = register(&manager, "resource-b", 40002);
 
-        assert!(manager.remove_session_by_port(40002).is_some());
+        assert!(manager
+            .remove_session_by_port(40002, WhipSessionEndReason::IceFailed)
+            .is_some());
 
         assert!(
             cleanup_sent.load(Ordering::SeqCst),
@@ -2293,6 +2385,125 @@ mod tests {
             cleanup_sent.load(Ordering::SeqCst),
             "flow stop must stop the session's watchdog"
         );
+    }
+
+    /// The session events sent since the last call.
+    fn drain(rx: &mut tokio::sync::broadcast::Receiver<StromEvent>) -> Vec<StromEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// Assert that `events` is exactly one `WhipSessionEnded` of `session_id`
+    /// on the test endpoint, for `expected`.
+    fn assert_ended(events: &[StromEvent], session_id: &str, expected: WhipSessionEndReason) {
+        match events {
+            [StromEvent::WhipSessionEnded {
+                flow_id,
+                block_id,
+                endpoint_id,
+                session_id: ended,
+                slot,
+                reason,
+            }] => {
+                assert_eq!(*flow_id, FlowId::from_u128(0x1100));
+                assert_eq!(block_id, "whip-input");
+                assert_eq!(endpoint_id, "endpoint");
+                assert_eq!(ended, session_id);
+                assert_eq!(*slot, 0);
+                assert_eq!(*reason, expected);
+            }
+            other => panic!("expected one WhipSessionEnded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_reports_its_start_and_its_client_delete_once() {
+        let manager = WhipSessionManager::new();
+        let mut rx = manager.events.subscribe();
+        register(&manager, "resource-a", 40001);
+
+        match drain(&mut rx).as_slice() {
+            [StromEvent::WhipSessionStarted {
+                flow_id,
+                block_id,
+                endpoint_id,
+                session_id,
+                slot,
+            }] => {
+                assert_eq!(*flow_id, FlowId::from_u128(0x1100));
+                assert_eq!(block_id, "whip-input");
+                assert_eq!(endpoint_id, "endpoint");
+                assert_eq!(session_id, "resource-a");
+                assert_eq!(*slot, 0);
+            }
+            other => panic!("expected one WhipSessionStarted, got {other:?}"),
+        }
+
+        assert!(manager.remove_session("resource-a").is_some());
+        assert_ended(
+            &drain(&mut rx),
+            "resource-a",
+            WhipSessionEndReason::ClientDelete,
+        );
+
+        // A second teardown of the same session finds nothing to report.
+        assert!(manager.remove_session("resource-a").is_none());
+        assert!(manager.unregister_endpoint("endpoint").is_empty());
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn unregistering_an_endpoint_ends_its_sessions_as_flow_stopped() {
+        let manager = WhipSessionManager::new();
+        register(&manager, "resource-b", 40002);
+        let mut rx = manager.events.subscribe();
+
+        assert_eq!(manager.unregister_endpoint("endpoint").len(), 1);
+
+        assert_ended(
+            &drain(&mut rx),
+            "resource-b",
+            WhipSessionEndReason::FlowStopped,
+        );
+    }
+
+    #[test]
+    fn a_refused_session_reports_nothing() {
+        let manager = WhipSessionManager::new();
+        let config = registered_endpoint(&manager);
+        manager.unregister_endpoint("endpoint");
+        let mut rx = manager.events.subscribe();
+        let (element, pipeline, cleanup_sent) = dummy_session();
+
+        assert!(!manager.register_session(NewWhipSession {
+            resource_id: "late".to_string(),
+            port: 40003,
+            element,
+            session_pipeline: pipeline,
+            endpoint_id: "endpoint".to_string(),
+            slot: 0,
+            config,
+            cleanup_sent,
+            activity: dead_publisher(Duration::ZERO),
+        }));
+
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_displaced_session_ends_as_displaced() {
+        let (manager, config, _) = full_endpoint(
+            "gone",
+            40004,
+            dead_publisher(TAKEOVER_IDLE_THRESHOLD + Duration::from_secs(1)),
+        );
+        let mut rx = manager.events.subscribe();
+
+        assert_eq!(
+            manager.allocate_slot_or_take_over(&config, "new").await,
+            Some(0)
+        );
+
+        assert_ended(&drain(&mut rx), "gone", WhipSessionEndReason::Displaced);
     }
 
     /// A pending-cleanup mark that is never claimed must not survive: session ports

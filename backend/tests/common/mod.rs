@@ -10,6 +10,7 @@ pub mod download;
 pub mod latency;
 pub mod manager;
 pub mod media_player;
+pub mod srt_debug;
 pub mod state;
 
 use gstreamer as gst;
@@ -31,6 +32,7 @@ pub fn missing_elements<'a>(required: &[&'a str]) -> Vec<&'a str> {
 /// Skipping on a missing element passes green and guards nothing, so CI sets
 /// `STROM_REQUIRE_GST_PLUGINS=1` to turn a skip into a failure. Every skip on a
 /// missing element goes through here, so none can quietly opt out of that.
+/// The exception is [`cef_available`], which has its own `STROM_REQUIRE_CEF`.
 pub fn require_or_skip(missing: &[&str]) -> bool {
     if missing.is_empty() {
         return true;
@@ -228,6 +230,39 @@ pub fn gl_available(required: &[&str]) -> bool {
     false
 }
 
+/// Returns whether `cefsrc` can run here. Panics instead of returning false when
+/// `STROM_REQUIRE_CEF` is set, so the CI job cannot pass by skipping.
+///
+/// The one skip that does not go through [`require_or_skip`], on purpose: the
+/// Linux jobs set `STROM_REQUIRE_GST_PLUGINS` but only `Test (Linux, cefsrc)` has
+/// the element, so `cefsrc` needs its own switch.
+pub fn cef_available() -> bool {
+    gst::init().unwrap();
+    let required = strom_types::env::var_opt("STROM_REQUIRE_CEF").is_some();
+
+    // On macOS CEF needs a Cocoa run loop on the main thread, which the test
+    // harness does not provide: starting a cefsrc blocks forever.
+    if !cfg!(target_os = "linux") {
+        assert!(
+            !required,
+            "STROM_REQUIRE_CEF is set, but these tests run on Linux only"
+        );
+        skip_notice("SKIP: cefsrc tests run on Linux only");
+        return false;
+    }
+
+    if gst::ElementFactory::find("cefsrc").is_some() {
+        return true;
+    }
+    assert!(
+        !required,
+        "STROM_REQUIRE_CEF is set but the cefsrc element is not installed \
+         (check GST_PLUGIN_PATH)"
+    );
+    skip_notice("SKIP: cefsrc not installed (set STROM_REQUIRE_CEF=1 to fail instead)");
+    false
+}
+
 /// A UDP port for a listener a test starts later, such as an SRT listener.
 ///
 /// The port is below every OS's ephemeral range (Linux from 32768, macOS and
@@ -246,6 +281,14 @@ pub fn listener_port() -> u16 {
         .map(|_| 20_000 + ((spread + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000) as u16)
         .find(|&port| std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok())
         .expect("no free UDP port for a listener")
+}
+
+/// [`listener_port`] for a TCP listener: the port is also free on TCP now.
+pub fn tcp_listener_port() -> u16 {
+    (0..1000)
+        .map(|_| listener_port())
+        .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .expect("no free TCP port for a listener")
 }
 
 /// What takes one entry of a GPU Vision Mixer input's answer to a CAPS query.

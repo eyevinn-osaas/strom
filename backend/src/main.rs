@@ -578,6 +578,10 @@ fn run_with_gui(
         // Promote VA-API plugin ranks (gstva plugins have rank=0 by default)
         promote_va_plugin_ranks();
 
+        // vah264enc gives wrong colours on Intel Battlemage (#1719). Before the
+        // demotion, so that STROM_QSV=off has the last word.
+        strom::gst::promote_qsv_h264_on_battlemage();
+
         // Intel QSV encoders corrupt the heap on Windows (#1163). Before the
         // static plugins: webrtcsink reads encoder ranks when it registers.
         strom::gst::demote_qsv_plugin();
@@ -651,6 +655,7 @@ fn run_with_gui(
             .media_downloads()
             .configure(config.media_download_settings());
         state.configure_relays(config.relays.clone());
+        state.set_turn_auth(config.turn_auth.clone());
         strom::media_download::spawn_temp_file_sweeper(state.media_path().clone());
         strom::tams::park::init(&config.data_dir);
         strom::tams::drain::start(state.events().clone());
@@ -865,6 +870,10 @@ async fn run_headless(
     // Promote VA-API plugin ranks (gstva plugins have rank=0 by default)
     promote_va_plugin_ranks();
 
+    // vah264enc gives wrong colours on Intel Battlemage (#1719). Before the
+    // demotion, so that STROM_QSV=off has the last word.
+    strom::gst::promote_qsv_h264_on_battlemage();
+
     // Intel QSV encoders corrupt the heap on Windows (#1163). Before the
     // static plugins: webrtcsink reads encoder ranks when it registers.
     strom::gst::demote_qsv_plugin();
@@ -934,6 +943,7 @@ async fn run_headless(
         .media_downloads()
         .configure(config.media_download_settings());
     state.configure_relays(config.relays.clone());
+    state.set_turn_auth(config.turn_auth.clone());
     strom::media_download::spawn_temp_file_sweeper(state.media_path().clone());
     strom::tams::park::init(&config.data_dir);
     strom::tams::drain::start(state.events().clone());

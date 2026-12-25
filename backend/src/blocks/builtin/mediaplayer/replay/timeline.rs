@@ -43,7 +43,7 @@ mod switch;
 
 pub use command::{parse_command, take_client_ref, Command, CommandError, Request};
 pub use edge::EdgeTracker;
-pub use queue::QueueItem;
+pub use queue::{AudioLine, QueueItem};
 pub use stats::{
     DecodeRecord, IndexView, PlayerConfig, PlayerStats, SourceIdent, StartMode, READY_TICKS,
 };
@@ -59,8 +59,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 use strom_types::replay::{
-    ReplayCause, ReplayEvent, ReplayEventKind, ReplayJogGrid, ReplayLiveMarginSource, ReplayMark,
-    ReplayReady, ReplayTarget, MAX_AUDIO_TRACKS,
+    check_transition_ms, ReplayCause, ReplayEvent, ReplayEventKind, ReplayJogGrid,
+    ReplayLiveMarginSource, ReplayMark, ReplayReady, ReplayTarget, MAX_AUDIO_TRACKS,
 };
 use strom_types::FlowId;
 use tracing::warn;
@@ -251,6 +251,13 @@ pub struct Region {
     pub start: i64,
     pub end: i64,
     pub end_action: EndAction,
+    /// The clip's own audio tracks (`cue`/`cue_next` with `audio_tracks`);
+    /// `None` = the group's choice.
+    pub tracks: Option<super::audio::TrackMask>,
+    /// The clip's audio fades, ms of output time; 0 = none. The fade-out is
+    /// used only when nothing is queued behind.
+    pub fade_in_ms: i64,
+    pub fade_out_ms: i64,
 }
 
 impl Region {
@@ -593,6 +600,37 @@ pub struct ReplayTimeline {
     events: tokio::sync::broadcast::Sender<ReplayEvent>,
 }
 
+/// Refuse an `audio_tracks` index at or above the cap, for command `cmd`.
+fn check_audio_tracks(cmd: &str, tracks: Option<&[u32]>) -> Result<(), CommandError> {
+    match tracks
+        .into_iter()
+        .flatten()
+        .find(|k| **k as usize >= MAX_AUDIO_TRACKS)
+    {
+        Some(bad) => Err(CommandError::OutOfRange(format!(
+            "{}: audio_tracks index {} is not below {}, the most tracks kept",
+            cmd, bad, MAX_AUDIO_TRACKS
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A fade of `cue` or `cue_next`, within the limits; absent is none.
+fn clip_fade_ms(cmd: &str, name: &str, ms: Option<i64>) -> Result<i64, CommandError> {
+    let ms = ms.unwrap_or(0);
+    check_transition_ms(&format!("{}: {}", cmd, name), ms).map_err(CommandError::Invalid)?;
+    Ok(ms)
+}
+
+/// A clip's own track choice as `cue` or `cue_next` gave it.
+fn clip_track_mask(
+    cmd: &str,
+    tracks: Option<&[u32]>,
+) -> Result<Option<super::audio::TrackMask>, CommandError> {
+    check_audio_tracks(cmd, tracks)?;
+    Ok(tracks.map(|t| super::audio::TrackMask::of(Some(t))))
+}
+
 /// The element whose clock and base time define the group's "now", and the
 /// base time the group's running times are on.
 struct ClockSource {
@@ -851,21 +889,13 @@ impl ReplayTimeline {
     /// Take an `audio` command's track choice. Refuses, changing nothing,
     /// an index at or above the cap.
     pub(super) fn set_audio_tracks(&self, tracks: &Option<Vec<u32>>) -> Result<(), CommandError> {
-        let sel = match tracks {
-            None => None,
-            Some(t) => {
-                if let Some(bad) = t.iter().find(|k| **k as usize >= MAX_AUDIO_TRACKS) {
-                    return Err(CommandError::OutOfRange(format!(
-                        "audio: audio_tracks index {} is not below {}, the most tracks kept",
-                        bad, MAX_AUDIO_TRACKS
-                    )));
-                }
-                let mut v = t.clone();
-                v.sort_unstable();
-                v.dedup();
-                Some(v)
-            }
-        };
+        check_audio_tracks("audio", tracks.as_deref())?;
+        let sel = tracks.as_ref().map(|t| {
+            let mut v = t.clone();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
         *lock(&self.audio_tracks) = sel;
         Ok(())
     }

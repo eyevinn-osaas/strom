@@ -76,6 +76,24 @@ workaround can go once we move past that version.
 
 ## Video
 
+### iHD `vah264enc` on Battlemage: wrong colours when the height is not a multiple of 32
+- **Seen on:** GStreamer 1.28.2, iHD 26.4.4, kernel 7.3.10 (`xe`), Ubuntu 26.04 container, on
+  Arc Pro B60 and B50 SR-IOV virtual functions. Other Battlemage cards, a whole GPU, other
+  Intel GPUs, H.265 and AV1 not checked.
+- **Symptom:** at 1280x720 the chroma sits 32 lines too high, with a green band at the bottom.
+  Mean error per chroma byte against the source (colour bars, decoded in software): 11.72,
+  against 0.01 for `x264enc` and `qsvh264enc`. 1920x1080 is correct. Nothing is logged.
+- **Repro:** `gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=NV12,width=1280,height=720 ! vah264enc ! h264parse ! avdec_h264 ! videoconvert ! pngenc snapshot=true ! filesink location=out.png`
+- **Hint:** a guess: it matches intel/media-driver#2120, a wrong chroma offset in the iHD
+  driver where the height aligned to 16 and to 32 differ.
+- **Tests:** none runs the driver; CI has no Intel GPU.
+  `videoenc::tests::battlemage_on_linux_selects_qsv_over_va_for_h264` covers the workaround's
+  choice (`backend/src/gst/intel_qsv_battlemage.rs`; remove it, or gate it on the driver
+  version, once fixed).
+- **Upstream:** [intel/media-driver#2120](https://github.com/intel/media-driver/issues/2120).
+  No fixed release known.
+- **Found in:** [#1719](https://github.com/Eyevinn/strom/issues/1719)
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
@@ -369,6 +387,47 @@ workaround can go once we move past that version.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
 ## Transport
+
+### `tsdemux`: timestamps move early behind a hole in the PCR
+- **Seen on:** GStreamer 1.22.0 (Debian 12). The same frames came out wrong on Strom's Linux
+  CI (GStreamer 1.28). A beta build (1.28.2) showed a matching shift; that this is its cause
+  is a guess, its segments' PCR layout was not read.
+- **Symptom:** MPEG-TS from `appsrc format=bytes` with a continuous PCR that has a step over
+  about 500 ms (`mpegtsmux` writes it on the video packets, so missing video leaves one).
+  Every stream comes out early behind it. 50 fps H.264 with 24 frames missing (520 ms
+  step): video and audio 20 ms early. More missing frames, a larger shift. A 500 ms step
+  was right.
+- **Repro:** mux 50 fps H.264 that lacks 30 frames in a row with `mpegtsmux`, then compare
+  the PTS out of `tsdemux` with the PTS in the PES headers.
+- **Hint:** guess: `mpegtspacketizer.c` takes a long PCR step for a discontinuity and
+  estimates the time behind it. Source not read. `ignore-pcr=true` is no way out with byte
+  input: every PTS came out empty.
+- **Also seen:** TAMS Output segments of a file with 25 video frames (500 ms) missing, on
+  Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
+  than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
+  the PCR on the video PID is the cause is inferred from this entry, not measured there.
+- **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
+  `replay/mod.rs`, `tams_import_gap_test.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666),
+  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds: replay (`replay/pcr.rs`)
+  clears every PCR but the first in an object whose PCR has a step over 400 ms and is
+  otherwise continuous. Live Recorder and TAMS Output give the PCR a PID of its own
+  (`prog-map`), so missing video leaves no hole in the clock of the PID the PMT names.
+
+### `mpegtsmux`: with a `PCR_n` PID in `prog-map`, the first PCR goes on PID 0
+- **Seen on:** Strom's Linux CI, GStreamer 1.28.2 (PR #1735, `Check (Linux)`: every segment carries PCRs on PIDs 0, 65, 66 and 256).
+- **Symptom:** the first PCR-only packet is on PID 0, not on the PCR PID. The video and audio
+  packets carry PCRs too. A file of one video frame then has no PCR on the PID its PMT names,
+  and `tsdemux` got no frame out of it (inferred from the code and a failing test).
+- **Repro:** mux one H.264 frame with `prog-map="program_map,PCR_1=256"` and demux the file.
+- **Hint (UNVERIFIED, from reading `tsmux.c`, not reproduced):** `tsmux_write_stream_packet` may write
+  the header from `program->pi` before setting `program->pi.pid = pcr_pid`.
+- **Tests:** `tams_import_gap_test.rs`, `ts_rebase.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1727](https://github.com/Eyevinn/strom/issues/1727). Workaround: TAMS Output
+  moves that packet to the PCR PID in the finished segment (`ts_rebase::name_first_pcr`). Live
+  Recorder sets `PCR_1` too and has no workaround; very short files from it are not measured.
 
 ### `tsdemux`: PTS wrap puts timestamps 26.5 h ahead in `ignore-pcr` mode
 - **Seen on:** GStreamer 1.28.2 (Ubuntu 26.04) and earlier.
@@ -797,6 +856,23 @@ workaround can go once we move past that version.
 - **Upstream:** not searched, not reported.
 - **Found in:** #1593, for #1564.
 
+### `whipserversrc` (webrtcsrc): an offer with no codec it may take is answered as accepted, with no pad
+- **Seen on:** gst-plugin-webrtc 0.15.4, Linux beta build. GStreamer version not recorded.
+- **Symptom:** with `video-codecs=["H264"]`, an offer whose video is only VP8, VP9 or H.265 gets
+  an answer that lists that codec as `recvonly`. The publisher connects and sends (about 245
+  frames measured), no `video_0` pad appears, and after a while the connection goes to
+  "disconnected". Neither side reports an error.
+- **Repro:** untested as `gst-launch`. POST a VP8-only offer to a `whipserversrc` with
+  `video-codecs` set to `H264`.
+- **Hint:** read in `src/webrtcsrc/imp.rs` of the 0.15.4 crate, not traced: only payloads in the
+  configured list are kept, and when none is left it logs "Not using media ... doesn't match our
+  codec restrictions" and leaves the transceiver alone. Since GStreamer 1.26 webrtcbin creates the
+  transceiver from the offer itself, which would explain the accepting answer (guess).
+- **Tests:** none run the upstream behaviour. WHIP Input refuses such an offer before forwarding
+  it (`whip_input_codec_refusal_test`).
+- **Upstream:** not searched, not reported.
+- **Found in:** #1700.
+
 ## Data flow
 
 ### `GstAggregator` stops on `not-negotiated` without posting to the bus
@@ -816,6 +892,26 @@ workaround can go once we move past that version.
 - **Tests:** `aggregator_stall_posts_nothing_itself_and_leaves_pipeline_playing`.
 - **Upstream:** not searched.
 - **Found in:** [#786](https://github.com/Eyevinn/strom/pull/786).
+
+### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
+- **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
+  picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+- **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
+  packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
+  is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
+  choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
+  `voaacenc`.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+- **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
+  nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
+  2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
+  `voaacenc` is inferred from the ranks and the figure, not read from its log.
+- **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
+  `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+- **Upstream:** not searched.
+- **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
+  Encoder block shifts its output by the delay with a pad offset.
 
 ## Muxing
 
