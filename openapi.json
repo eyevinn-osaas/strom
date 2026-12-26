@@ -7277,7 +7277,7 @@
               "string",
               "null"
             ],
-            "description": "Human-readable detail naming the element and pad whose task stopped,\nor the WHIP slot that stalled. `None` when the block is healthy."
+            "description": "Human-readable detail naming the element and pad whose task stopped,\nthe WHIP slot that stalled, or the link that never formed (only its\nsource where Strom inserted a tee). `None` when the block is healthy."
           },
           "status": {
             "$ref": "#/components/schemas/BlockHealthStatus",
@@ -11769,6 +11769,28 @@
                   "null"
                 ],
                 "description": "A source URI for angle `block` to switch to."
+              },
+              "video_fade_in": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture in from a colour, from `in`. A cued clip that\nwaits shows its first picture; the fade starts on play."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_fade_out": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture out to a colour, ending at `out`; the colour is\nheld while the clip is held at its out. Used only when no clip is\nqueued behind this one, and not with `end_action: loop`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },
@@ -11885,6 +11907,28 @@
                   {
                     "$ref": "#/components/schemas/ReplayTransition",
                     "description": "The audio transition into this clip from the one before it."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_fade_out": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoFade",
+                    "description": "Fade the picture out to a colour, ending at `out`; the colour is\nheld while the clip is held at its out. Used only when no clip is\nqueued behind this one, and not with `end_action: loop`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "video_transition": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ReplayVideoTransition",
+                    "description": "The video transition into this clip from the one before it."
                   },
                   {
                     "type": "null"
@@ -13254,6 +13298,90 @@
           "v_fade"
         ]
       },
+      "ReplayVideoFade": {
+        "type": "object",
+        "description": "A video fade from or to a colour, at the start or the end of a clip list.",
+        "required": [
+          "duration_ms"
+        ],
+        "properties": {
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#RRGGBB`; default black."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms of output time, rounded to whole output frames."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayVideoTransition": {
+        "type": "object",
+        "description": "The video transition into a clip from the one before it. The duration is\nin output (playback) time, whatever the clips' speeds.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "alignment": {
+            "$ref": "#/components/schemas/ReplayTransitionAlignment"
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#RRGGBB` for `fade_in`, `fade_out` and `v_fade`; default black."
+          },
+          "curve": {
+            "$ref": "#/components/schemas/ReplayVideoTransitionCurve"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/ReplayWipeDirection",
+            "description": "For `wipe`."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "0 .. 2000 ms, rounded to whole output frames; 0 (the default) is a cut."
+          },
+          "type": {
+            "$ref": "#/components/schemas/ReplayVideoTransitionType"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplayVideoTransitionCurve": {
+        "type": "string",
+        "description": "How a video transition changes over its frames.",
+        "enum": [
+          "linear"
+        ]
+      },
+      "ReplayVideoTransitionType": {
+        "type": "string",
+        "description": "How the picture goes from one clip to the next.",
+        "enum": [
+          "cut",
+          "mix",
+          "wipe",
+          "fade_in",
+          "fade_out",
+          "v_fade"
+        ]
+      },
+      "ReplayWipeDirection": {
+        "type": "string",
+        "description": "The way the edge of a wipe moves.",
+        "enum": [
+          "left_to_right",
+          "right_to_left"
+        ]
+      },
       "ReplayWsError": {
         "type": "object",
         "description": "A refused command on the WebSocket.",
@@ -14433,7 +14561,7 @@
           },
           "file": {
             "type": "string",
-            "description": "Playlist entry (path or URI)."
+            "description": "Playlist entry (path or URI). A stinger page's entry is its URL as\nconfigured, but a take reports it with possibly secret parts masked,\nso the two can differ, and the masked one is refused as a take's `file`."
           },
           "index": {
             "type": "integer",
@@ -14665,6 +14793,14 @@
           "mask_only"
         ]
       },
+      "StingerSourceKind": {
+        "type": "string",
+        "description": "What feeds a vision mixer's stinger input.",
+        "enum": [
+          "clips",
+          "page"
+        ]
+      },
       "StingerState": {
         "type": "object",
         "description": "Stinger state of one vision mixer.",
@@ -14739,7 +14875,18 @@
               "string",
               "null"
             ],
-            "description": "The Media Player wired to the stinger input."
+            "description": "The block wired to the stinger input."
+          },
+          "source_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StingerSourceKind",
+                "description": "What kind of block that is."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -16065,7 +16212,7 @@
           },
           {
             "type": "object",
-            "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, or a WHIP Input slot stopped producing usable media.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+            "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, a WHIP Input slot stopped producing usable media, or a\nlink from the block never formed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
             "required": [
               "data",
               "type"
@@ -16073,7 +16220,7 @@
             "properties": {
               "data": {
                 "type": "object",
-                "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, or a WHIP Input slot stopped producing usable media.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
+                "description": "A block stopped passing data, or resumed: a pad task in its element\nchain stopped, a WHIP Input slot stopped producing usable media, or a\nlink from the block never formed.\n\nEmitted on a change of status, and on a change of `causes` while the\nblock stays failed; not on every health poll.",
                 "required": [
                   "flow_id",
                   "block_id",
@@ -16096,7 +16243,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "Element and pad whose task stopped, or the WHIP slot that stalled;\nNone when the block recovered"
+                    "description": "Element and pad whose task stopped, the WHIP slot that stalled, or\nthe link that never formed (only its source where Strom inserted a\ntee); None when the block recovered"
                   },
                   "flow_id": {
                     "type": "string",

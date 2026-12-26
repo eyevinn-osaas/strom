@@ -386,6 +386,23 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** [#1225](https://github.com/Eyevinn/strom/pull/1225)
 
+### `flvdemux` 1.28: all AAC after a repeated `onMetaData` is dropped
+- **Seen on:** GStreamer 1.28.10 (Debian sid). The same loss on Strom's Linux CI (1.28.2).
+  1.22.0 (Debian 12) reads the same kind of file whole.
+- **Symptom:** an FLV with AAC at 48 kHz gives a few audio buffers, then none; video comes
+  through. No bus message, only `got AAC audio packet before codec data` in the debug log.
+- **Repro:** mux H.264 (`x264enc`) and 48 kHz AAC (`avenc_aac`) with `flvmux`, then
+  `filesrc ! flvdemux ! audio/mpeg ! aacparse ! avdec_aac`. 10 of 95 audio frames came out.
+  With every `onMetaData` tag after the first removed from the file, all 95 came out.
+- **Hint:** `gstflvdemux.c` (1.28.2): `audiosamplerate` in `onMetaData` overwrites the
+  track's rate (48000). The next AAC tag header says 44100, as FLV always does for AAC, so
+  `gst_flv_demux_parse_tag_audio` takes the settings as changed and clears the codec data.
+- **Effect in Strom:** `flvmux` in the RTMP Output repeats `onMetaData` mid-stream, so a
+  receiver that reads it with this `flvdemux` loses the audio. Not changed in the product.
+- **Tests:** `aac_delay_outputs_test` removes the repeated tags before it reads back.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1759](https://github.com/Eyevinn/strom/issues/1759).
+
 ## Transport
 
 ### `tsdemux`: timestamps move early behind a hole in the PCR
@@ -875,6 +892,33 @@ workaround can go once we move past that version.
 
 ## Data flow
 
+### `whipserversrc` (webrtcsrc): a second `webrtcbin` source pad is left unlinked and stops the video
+- **Seen on:** gst-plugin-webrtc 0.15.4 (statically linked) on Strom's Linux CI, GStreamer
+  1.28. The same test has delivered no frames at all on macOS once; that log has not been tied
+  to this.
+- **Symptom:** decoded video from a `whipclientsink` publisher stops for good after 4 to 6
+  frames. Measured: a RED packet (payload type 96, next to H.264 on 97) reaches the session's
+  `rtpptdemux`, `webrtcbin` adds a second source pad `src_1`, nothing links it
+  (`whipserversrc` exposes `video_0` only), and its last flow result is `not-linked`. In the
+  same millisecond `rtpjitterbuffer` stops pushing; about 30 ms later `nicesrc` stops reading
+  and the socket's receive queue fills. ICE and DTLS stay connected and nothing is posted on
+  the bus. Cycles without a RED pad passed.
+- **Repro:** not possible with `gst-launch-1.0`; the test below puts the RED payload type on one
+  H.264 packet of a live session.
+- **Hint:** `rtpptdemux` returns its pad's flow return as it is (`gst_rtp_pt_demux_chain`, read
+  at 1.28.2), and `webrtcsrc`'s `handle_webrtc_src_pad` adds a ghost pad with no target for a
+  pad it has no source pad for ("Unused webrtcbin pad", read at 0.15.4). Guess: the
+  jitterbuffer's task pauses on the `not-linked` (source not read). Not known: how a RED packet
+  gets past `rtpreddec` in the runs that failed, and whether other publishers send one that
+  does.
+- **Tests:** `a_webrtcbin_pad_nobody_exposes_does_not_stop_the_video` in
+  `whip_input_unused_pad_test.rs`.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1730](https://github.com/Eyevinn/strom/issues/1730). Workaround: WHIP Input
+  drains a session `webrtcbin` source pad that is still unlinked after `webrtcsrc` has handled
+  it (`blocks/builtin/whip/input/unlinked_pad_drain.rs`). WHEP Input also builds on `webrtcsrc`
+  and has not been checked.
+
 ### `GstAggregator` stops on `not-negotiated` without posting to the bus
 - **Seen on:** GStreamer 1.28.8 (macOS, Homebrew).
 - **Symptom:** after a downstream `not-negotiated`, the aggregator pauses its source pad
@@ -896,33 +940,70 @@ workaround can go once we move past that version.
 ### AAC encoders do not signal their delay, and `avenc_aac` has rank NONE
 - **Seen on:** beta build `c596c417` (Linux, Docker image): sound 33 ms late against the
   picture after one AAC encode (Strom #1701). Source read on the GStreamer 1.28 branch.
+  For `faac`: GStreamer 1.28.10 and faac 3.0.1 from Homebrew, `macos-26-arm64` CI runner.
 - **Symptom:** an AAC encoder puts priming samples before the audio and gives the first
   packet the PTS of the first input sample. Without an edit list (MPEG-TS) the decoded sound
   is late by the delay. `gstavaudenc.c` registers `avenc_aac` with `GST_RANK_NONE`, so
   choosing an encoder by rank skips it, and without `fdkaacenc` the Audio Encoder block gets
-  `voaacenc`.
-- **Repro:** `backend/tests/it/audioenc_delay_test.rs`.
+  `voaacenc`. The blocks that encode raw audio themselves (Live Recorder, MPEG-TS/SRT
+  Output, RTMP Output) create `avenc_aac` by name. Sound into a Live Recorder measured
+  21.0 ms late on macOS (Strom #1759), which fits 1024 samples at 48 kHz; that this is
+  FFmpeg's priming was not read from its source. Homebrew's GStreamer on macOS has `faac`
+  and neither `voaacenc` nor `fdkaacenc` (seen on 1.28.7, Strom #1747), so the block picks
+  `faac` there. `faac` is late by 1024 samples through the block, measured at 44.1 kHz
+  (23.2 ms) and 48 kHz (21.3 ms), each at 64 and 192 kbps (Strom #1747,
+  [job 160252738728](https://github.com/Eyevinn/strom/actions/runs/51834782365/job/160252738728)).
+  Other rates, and `faac` on Linux or Windows, are not measured.
+- **Repro:** `backend/tests/it/audioenc_delay_test.rs`; for `avenc_aac`,
+  `backend/tests/it/aac_delay_outputs_test.rs` and `aac_delay_srt_output_test.rs`.
 - **Hint:** `gstfdkaacenc.c` lists "Signal encoder delay" as not done; `gstvoaacenc.c` does
   nothing about it. 1600 samples for `voaacenc` matches the 33 ms measured at 48 kHz, and
   2048 is libfdk-aac's AAC-LC delay (not measured here). That the beta image picked
-  `voaacenc` is inferred from the ranks and the figure, not read from its log.
+  `voaacenc` is inferred from the ranks and the figure, not read from its log. For `faac`,
+  neither `gstfaac.c` nor libfaac was read; that 1024 samples is its priming is a guess.
 - **Tests:** `aac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay`,
   `beep_stays_with_the_picture_in_the_segment_tams_output_stores` and
-  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`.
+  `beep_stays_with_the_picture_in_the_mp4_the_recorder_writes`; the
+  `raw_audio_in_*_is_not_late_by_the_encoder_delay` tests. For `faac`,
+  `faac_from_the_audio_encoder_block_is_not_late_by_the_encoder_delay` prints the figures
+  and, where the block picks `faac`, checks the correction.
 - **Upstream:** not searched.
 - **Found in:** [#1701](https://github.com/Eyevinn/strom/issues/1701). Workaround: the Audio
-  Encoder block shifts its output by the delay with a pad offset.
+  Encoder block and the three outputs shift the encoder's output by the delay with a pad
+  offset (`backend/src/gst/aac_delay.rs`). The Audio Encoder block's own `avenc_aac` path
+  is left as it is.
 
 ## Muxing
 
 ### `isofmp4mux` (gst-plugin-isobmff): `add_elst_info` subtracts with overflow on a clipped AAC buffer
-- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; version not read from the log). Not seen on `Check (Linux)`.
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin), with `gstreamer-rs` 0.25.3, on the `Build (macOS)` CI runner (GitHub-hosted, Homebrew GStreamer; 1.28.10 in job 160364382907, not read for the earlier runs). Not seen on `Check (Linux)` (1.28.2 in job 160363333250).
 - **Symptom:** two muxer threads panic with `attempt to subtract with overflow` at `gstreamer-0.25.3/src/format/clock_time.rs:623`, from `add_elst_info` (`src/isobmff/fmp4mux/imp.rs:584`) <- `pop_buffer` (`:1008`) <- `queue_available_buffers` (`:1473`) <- `aggregate` (`:5133`). The aggregator then stops, nothing is recorded, and the Live Recorder cases time out. Measured: three of three PR runs (job 156224460862 and two others) panic the same way.
+
+  **Measured** muxer input, one run per platform on Strom commit c4451bee (macOS job 160364382907, Linux job 160363333250): audio buffer 0 into `isofmp4mux:sink_1` in `mp4_first_file_starts_at_the_earliest_track` (AAC-LC, 44100 Hz, mono).
+
+  | | macOS | Linux |
+  |---|---|---|
+  | PTS = DTS | 0:00:00.000287667 | 0:00:00.000423772 |
+  | duration | 0:00:00.023219954 | 0:00:00.023219954 |
+  | size | 196 | 302 |
+  | flags | `DISCONT` | `DISCONT` |
+  | `AudioClippingMeta` (start, end), `Default` format | 1275069150, 912488033 | none |
+
+  Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
-- **Hint:** guess, from reading `add_elst_info` only (the input values were not logged). The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it only underflows on a buffer whose end PTS is small, such as the first ones of a live stream. Why only macOS is not known: possibly the AAC encoder there (the existing skips in `live_recorder_test.rs` name FFmpeg 9.1 AAC, #1334) sets a clipping meta on a buffer that the Linux one does not. Strom feeds the muxer ordinary parsed AAC from `aacparse`; no Strom-side input fix is known.
-- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded).
+- **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. Which element attaches the meta is not established. Why only macOS is not known. No Strom-side input fix is known.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases listed under **Tests** are skipped on macOS and run on Linux. A fix needs a patch to the fork (a decision on the pin) or the first PTS/DTS and the clipping meta logged on the macOS job.
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the two Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
+
+### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
+- **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
+- **Symptom:** after a video request pad is released while the muxer is running, nothing more is written, the other tracks included. No error reaches the bus. Measured once: video 9.70 s and audio 9.73 s in the file of a flow that ran about 14 s longer.
+- **Repro:** untested. Sketch: a live video and audio into `isofmp4mux`, then unlink and `release_request_pad` the video pad after a few fragments.
+- **Hint:** from reading the source, not traced at run time: `release_pad` (`src/isobmff/fmp4mux/imp.rs`) removes the pad but leaves its stream in `state.streams`. That stream has no buffers and its pad never reports EOS, and video streams sort first, so a timeout drain asks for more data for ever.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the refused Live Recorder case reads the file back.
+- **Upstream:** not searched, not reported.
+- **Found in:** strom#931. Workaround: the Live Recorder keeps the pad and ends the track with EOS.
 
 ### `multifilesink`: `next-file=max-duration` assumes PTS never steps back
 - **Seen on:** read in the 1.22.0 source; not observed or measured.
@@ -986,6 +1067,44 @@ workaround can go once we move past that version.
 - **Tests:** `backend/tests/it/recorder_stall_test.rs`, module `reserved_header`.
 - **Upstream:** not searched.
 - **Found in:** strom#932. Workaround: the Recorder (`backend/src/blocks/builtin/recorder/reservation.rs`) sets the muxer's reservation to `max-size-time` plus one hour and puts it back from a `notify` handler whenever `splitmuxsink` lowers it. Audio-only stretches past that hour are not handled.
+
+### A bin with `async-handling` can be left short of its target state for good
+- **Seen on:** GStreamer 1.28 in CI (Linux) and 1.28.10 (conda-forge, Linux), `splitmuxsink` with
+  `async-handling=true`.
+- **Symptom:** the pipeline stays `PAUSED` with `PLAYING` pending and never posts EOS, although
+  EOS reached the file sink inside `splitmuxsink`. `splitmuxsink` is `PAUSED` with `PLAYING`
+  pending, and the pipeline posts `ASYNC_DONE` over and over (947622 of them in 30 s). About one
+  run in twenty of a 50-buffer audio-only recording in CI; within 30 recordings when the test is
+  pinned to one busy CPU. Measured.
+- **Repro:** untested, and not `gst-launch`: unlock such a bin in a pipeline still going to
+  `PAUSED` and call `gst_element_sync_state_with_parent` from a streaming thread.
+- **Hint:** measured with `GST_DEBUG=bin:5,GST_STATES:4`: the continuation is scheduled, the
+  pipeline sets the sink to `PAUSED`, then `state continue aborted due to intervening change`.
+  Read in `gstbin.c` (1.28.2): the bin takes the
+  `ASYNC_DONE` of its first preroll and queues `gst_bin_continue_func`, which returns without
+  doing anything if `state_cookie` changed, as it does when the parent asks for `PAUSED` and
+  then `PLAYING`. A later `set_state` finds a state still pending and returns `ASYNC`, so nothing
+  continues it. A parent whose child answers `ASYNC` without having posted `ASYNC_START` commits
+  and retries at once, hence the flood of `ASYNC_DONE`.
+- **Tests:** `recorder_test::activation_during_preroll`.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. Workaround: the Recorder never sets its sink further than the pipeline
+  has asked of its children (`activate_recording_sink` in
+  `backend/src/blocks/builtin/recorder.rs`).
+
+### A pipeline at PLAYING can hold every sink's EOS and not post its own
+- **Seen on:** GStreamer 1.28.10 (conda-forge, Linux), test processes pinned to one busy CPU.
+- **Symptom:** pipeline and `splitmuxsink` are `PLAYING`, `splitmuxsink` has posted EOS to the
+  pipeline, and the pipeline posts none. 4 stalls in about 700 runs of up to 92 short recordings.
+  Measured.
+- **Repro:** none outside the Recorder tests. A loop with no late-joining sink, `splitmuxsink` with
+  and without `async-handling`, did not stall in about 25000 recordings each.
+- **Hint:** a guess. `gst_bin_post_message` posts a `state-changed` first and sets `posted_playing`
+  after, so an older message posted by a second state-continue thread could clear the flag that
+  `bin_do_eos` needs. The flag was not observed.
+- **Tests:** `recorder_test::activation_during_preroll` and `unfed_track` can hit it.
+- **Upstream:** not searched.
+- **Found in:** strom#1749. No workaround.
 
 ### `splitmuxsink`: a file sink that cannot open its file pauses the source behind a `tee`
 - **Seen on:** GStreamer 1.28.2 (Strom beta build at `aeaa62dc`).

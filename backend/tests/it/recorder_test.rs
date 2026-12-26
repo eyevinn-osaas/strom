@@ -8,6 +8,8 @@
 //! - `ts_passthrough_idle`: the same for the `multifilesink` of `ts_passthrough`.
 //! - `unfed_track`: `splitmuxsink` pads go to connected tracks only, and to
 //!   every connected track before data flows.
+//! - `activation_during_preroll`: a sink activated while the pipeline is on its
+//!   way to PAUSED stays behind it, and short recordings reach EOS (#1749).
 //! - `stalled_track`, in `recorder_stall_test`: a track that stops delivering
 //!   must not freeze the rest.
 //! - `late_first_data`: a recorder whose first buffer arrives after the flow is
@@ -659,6 +661,134 @@ mod ts_passthrough_split {
     }
 }
 
+/// The recording sink joins from a caps probe, on a streaming thread, while the
+/// pipeline may still be changing state. A sink taken to PLAYING ahead of the
+/// pipeline could be left short of it for good, with no EOS (#1749).
+mod activation_during_preroll {
+    use super::*;
+
+    /// Activates the sink while a second, unfed sink holds the pipeline short
+    /// of PAUSED, so the order of events does not depend on timing.
+    #[test]
+    fn the_recording_sink_does_not_get_ahead_of_the_pipeline() {
+        if !plugins_available() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pipeline = gst::Pipeline::new();
+        let rec = add_mp4_recorder(&pipeline, "rec", tmp.path(), 0, 1);
+        let audio = audio_source(&pipeline, 50, false);
+        audio
+            .link(&rec.input("audio_input_0"))
+            .expect("link audio into recorder");
+        rec.run_setups();
+
+        let gate = gst::ElementFactory::make("appsrc").build().expect("appsrc");
+        let gate_sink = gst::ElementFactory::make("fakesink")
+            .build()
+            .expect("fakesink");
+        pipeline.add_many([&gate, &gate_sink]).unwrap();
+        gate.link(&gate_sink).unwrap();
+
+        // Holds the caps back until `set_state` has returned.
+        let audio_src = audio.static_pad("src").expect("encoder src pad");
+        let block = audio_src
+            .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                gst::PadProbeReturn::Ok
+            })
+            .expect("block probe");
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .expect("pipeline accepts PLAYING");
+        audio_src.remove_probe(block);
+
+        let sink = pipeline
+            .by_name(&format!("rec:{SPLITMUXSINK_SUFFIX}"))
+            .expect("recording sink");
+        // The caps probe links the pad after it has set the sink's state.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sink.sink_pads().iter().any(|pad| pad.is_linked()) {
+            assert!(Instant::now() < deadline, "the track was never linked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (_, pipeline_current, pipeline_pending) = pipeline.state(gst::ClockTime::ZERO);
+        let (_, sink_current, sink_pending) = sink.state(gst::ClockTime::ZERO);
+
+        // Open the gate: EOS prerolls its sink.
+        let flow: gst::FlowReturn = gate.emit_by_name("end-of-stream", &[]);
+        let report = wait_for_eos_report(&pipeline, Duration::from_secs(30));
+        let files = recordings(tmp.path(), "rec");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(
+            (pipeline_current, pipeline_pending),
+            (gst::State::Ready, gst::State::Playing),
+            "the gate did not hold the pipeline short of PAUSED"
+        );
+        assert!(
+            sink_current != gst::State::Playing && sink_pending != gst::State::Playing,
+            "the recording sink got ahead of the pipeline: {sink_current:?} \
+             (pending {sink_pending:?})"
+        );
+        assert_eq!(flow, gst::FlowReturn::Ok, "end-of-stream on the gate");
+        if let Err(report) = report {
+            panic!("pipeline never reached EOS within 30s\n{report}");
+        }
+        assert!(total_bytes(&files) > 0, "no recording: {files:?}");
+    }
+
+    /// The stall itself is a race (about one run in twenty in CI), so the short
+    /// feed is repeated on fresh pipelines.
+    #[test]
+    fn short_audio_only_recordings_reach_eos_every_time() {
+        if !plugins_available() {
+            return;
+        }
+
+        for (container, muxer) in [
+            ("mp4", "mp4mux"),
+            ("mkv", "matroskamux"),
+            ("mpegts", "mpegtsmux"),
+        ] {
+            if !common::plugins_available(&[muxer]) {
+                continue;
+            }
+            for cycle in 1..=30 {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let pipeline = gst::Pipeline::new();
+                let rec = add_recorder(
+                    &pipeline,
+                    "rec",
+                    tmp.path(),
+                    &[("container", PropertyValue::String(container.to_string()))],
+                );
+                audio_source(&pipeline, 50, false)
+                    .link(&rec.input("audio_input_0"))
+                    .expect("link audio into recorder");
+                rec.run_setups();
+
+                pipeline
+                    .set_state(gst::State::Playing)
+                    .expect("pipeline goes to PLAYING");
+                let report = wait_for_eos_report(&pipeline, Duration::from_secs(30));
+                let files = recordings(tmp.path(), "rec");
+                pipeline.set_state(gst::State::Null).unwrap();
+
+                if let Err(report) = report {
+                    panic!("{container}, cycle {cycle}: no EOS within 30s\n{report}");
+                }
+                assert!(
+                    total_bytes(&files) > 0,
+                    "{container}, cycle {cycle}: no recording: {files:?}"
+                );
+            }
+        }
+    }
+}
+
 /// How the recorder hands out `splitmuxsink` sink pads.
 ///
 /// `splitmuxsink` releases a GOP only once every requested pad has reached the
@@ -1132,10 +1262,215 @@ pub(crate) mod unfed_track {
 /// and it stalls until the timeout fires.
 mod splitmux_threading {
     use super::*;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// Long enough for a healthy run (which finishes in under a second) to
     /// never flake, short enough that a reintroduced deadlock fails promptly.
     const RUN_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Fresh pipelines per test run. The stall of #1439 is intermittent, so one
+    /// cycle rarely shows it.
+    const CYCLES: u32 = 30;
+
+    /// How many of one kind of item passed a pad, and when the first and the
+    /// last did, in microseconds since the watch started.
+    struct Passed {
+        count: AtomicU64,
+        first_us: AtomicU64,
+        last_us: AtomicU64,
+    }
+
+    impl Passed {
+        fn new() -> Self {
+            Self {
+                count: AtomicU64::new(0),
+                first_us: AtomicU64::new(u64::MAX),
+                last_us: AtomicU64::new(0),
+            }
+        }
+
+        /// Atomics only: called from a buffer probe.
+        fn note(&self, items: u64, epoch: Instant) {
+            let now = epoch.elapsed().as_micros() as u64;
+            self.first_us.fetch_min(now, Ordering::SeqCst);
+            self.last_us.fetch_max(now, Ordering::SeqCst);
+            self.count.fetch_add(items, Ordering::SeqCst);
+        }
+
+        fn count(&self) -> u64 {
+            self.count.load(Ordering::SeqCst)
+        }
+
+        fn describe(&self) -> String {
+            let count = self.count();
+            if count == 0 {
+                return "0".to_string();
+            }
+            format!(
+                "{count} (first at {} us, last at {} us)",
+                self.first_us.load(Ordering::SeqCst),
+                self.last_us.load(Ordering::SeqCst)
+            )
+        }
+    }
+
+    /// The buffers and caps events a probe saw on one pad.
+    struct PadCounts {
+        buffers: Passed,
+        caps: Passed,
+    }
+
+    /// Where a watched pad sits between the file source and the recorder.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stage {
+        DemuxSrc,
+        IdentitySrc,
+        GuardSink,
+        GuardSrc,
+    }
+
+    struct WatchedPad {
+        stage: Stage,
+        label: String,
+        pad: gst::glib::WeakRef<gst::Pad>,
+        counts: Arc<PadCounts>,
+    }
+
+    /// Diagnostic for #1439: what passed each pad between `tsdemux` and the
+    /// recorder's caps probes. The pads are held weakly, so the `pad-added`
+    /// handler can keep a clone.
+    #[derive(Clone)]
+    struct Watch {
+        epoch: Instant,
+        pads: Arc<Mutex<Vec<WatchedPad>>>,
+    }
+
+    impl Watch {
+        fn new() -> Self {
+            Self {
+                epoch: Instant::now(),
+                pads: Arc::default(),
+            }
+        }
+
+        /// Count the buffers and caps events that pass `pad` from now on. A
+        /// probe added after the recorder's own caps probe on the same pad
+        /// counts a caps event only once that probe has returned.
+        fn pad(&self, stage: Stage, label: &str, pad: &gst::Pad) {
+            let counts = Arc::new(PadCounts {
+                buffers: Passed::new(),
+                caps: Passed::new(),
+            });
+            let probe_counts = Arc::clone(&counts);
+            let epoch = self.epoch;
+            pad.add_probe(
+                gst::PadProbeType::BUFFER
+                    | gst::PadProbeType::BUFFER_LIST
+                    | gst::PadProbeType::EVENT_DOWNSTREAM,
+                move |_pad, info| {
+                    match info.data.as_ref() {
+                        Some(gst::PadProbeData::Buffer(_)) => probe_counts.buffers.note(1, epoch),
+                        Some(gst::PadProbeData::BufferList(list)) => {
+                            probe_counts.buffers.note(list.len() as u64, epoch)
+                        }
+                        Some(gst::PadProbeData::Event(event))
+                            if event.type_() == gst::EventType::Caps =>
+                        {
+                            probe_counts.caps.note(1, epoch)
+                        }
+                        _ => {}
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
+            if let Ok(mut pads) = self.pads.lock() {
+                pads.push(WatchedPad {
+                    stage,
+                    label: label.to_string(),
+                    pad: pad.downgrade(),
+                    counts,
+                });
+            }
+        }
+
+        /// Which of the ways to stall this was, then every watched pad. Taken
+        /// while the pipeline still runs: Null drops the sticky events.
+        fn report(&self, pipeline: &gst::Pipeline) -> String {
+            let sink_locked = pipeline
+                .by_name(&format!("rec:{SPLITMUXSINK_SUFFIX}"))
+                .map(|sink| sink.is_locked_state());
+            let Ok(pads) = self.pads.lock() else {
+                return "#1439: the list of watched pads is poisoned\n".to_string();
+            };
+            let mut report = format!("#1439: splitmuxsink locked={sink_locked:?}\n");
+
+            let demux_buffers: u64 = pads
+                .iter()
+                .filter(|w| w.stage == Stage::DemuxSrc)
+                .map(|w| w.counts.buffers.count())
+                .sum();
+            if demux_buffers == 0 {
+                report.push_str("#1439: tsdemux pushed no buffer\n");
+            }
+            for sink in pads.iter().filter(|w| w.stage == Stage::GuardSink) {
+                if sink.counts.caps.count() == 0 {
+                    report.push_str(&format!("#1439: no caps reached {}\n", sink.label));
+                }
+            }
+            for src in pads.iter().filter(|w| w.stage == Stage::GuardSrc) {
+                let linked = src.pad.upgrade().is_some_and(|pad| pad.is_linked());
+                let what = match (linked, sink_locked) {
+                    (false, _) => "is not linked onward",
+                    (true, Some(true)) => "is linked onward, yet the sink is still locked",
+                    (true, _) => "is linked onward",
+                };
+                report.push_str(&format!("#1439: {} {what}\n", src.label));
+            }
+
+            for watched in pads.iter() {
+                report.push_str(&format!(
+                    "  {}: buffers {}, caps events {}\n",
+                    watched.label,
+                    watched.counts.buffers.describe(),
+                    watched.counts.caps.describe()
+                ));
+                let Some(pad) = watched.pad.upgrade() else {
+                    report.push_str("    pad is gone\n");
+                    continue;
+                };
+                let Some(element) = pad.parent_element() else {
+                    report.push_str("    pad has no element\n");
+                    continue;
+                };
+                report.push_str(&describe_pad(&element, &pad));
+                let peer = pad
+                    .peer()
+                    .and_then(|peer| peer.parent_element())
+                    .map(|peer| peer.name().to_string());
+                report.push_str(&format!("    peer element: {peer:?}\n"));
+            }
+            report
+        }
+
+        /// A count of zero in a report only means something if the probes see
+        /// what a healthy run sends, so every healthy cycle checks that they do.
+        fn assert_saw_media(&self, cycle: u32) {
+            let pads = self.pads.lock().expect("watched pads");
+            // Two tracks, each watched at the four stages.
+            assert_eq!(pads.len(), 8, "cycle {cycle}: watched pads");
+            for watched in pads.iter() {
+                assert!(
+                    watched.counts.buffers.count() > 0 && watched.counts.caps.count() > 0,
+                    "cycle {cycle}: the probe on {} saw buffers {}, caps events {}",
+                    watched.label,
+                    watched.counts.buffers.describe(),
+                    watched.counts.caps.describe()
+                );
+            }
+        }
+    }
 
     /// Write a 5 s MPEG-TS file carrying H.264 video and AAC audio.
     fn write_test_transport_stream(path: &Path) {
@@ -1172,13 +1507,22 @@ mod splitmux_threading {
 
     /// A recorder fed by a single demuxer streaming task must record both legs
     /// to completion. Without its queue per leg the two `splitmuxsink` sink
-    /// pads deadlock on that shared thread and this times out.
+    /// pads deadlock on that shared thread and this times out. Repeated on
+    /// fresh pipelines; a timeout says what passed each pad (#1439).
     #[test]
+    #[ignore = "flaky on Linux CI: timed out waiting for EOS, three times in 7 days, quarantined per Flaky CI digest #1812; tracked in #1439"]
     fn records_video_and_audio_from_a_single_demux_thread() {
         if !plugins_available() {
             return;
         }
 
+        for cycle in 1..=CYCLES {
+            record_from_a_single_demux_thread(cycle);
+        }
+    }
+
+    /// One cycle: a new transport stream, pipeline and recorder.
+    fn record_from_a_single_demux_thread(cycle: u32) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let ts_path = tmp.path().join("source.ts");
         write_test_transport_stream(&ts_path);
@@ -1220,9 +1564,31 @@ mod splitmux_threading {
         video_out.link(&rec.input("video_input_0")).unwrap();
         audio_out.link(&rec.input("audio_input_0")).unwrap();
 
+        let watch = Watch::new();
+        for (track, identity, input) in [
+            ("video", &video_out, "video_input_0"),
+            ("audio", &audio_out, "audio_input_0"),
+        ] {
+            let guard = rec.input(input);
+            for (stage, name, element, pad) in [
+                (Stage::IdentitySrc, "identity", identity, "src"),
+                (Stage::GuardSink, "guard", &guard, "sink"),
+                (Stage::GuardSrc, "guard", &guard, "src"),
+            ] {
+                watch.pad(
+                    stage,
+                    &format!("{track} {name} {pad} pad"),
+                    &element.static_pad(pad).expect("static pad"),
+                );
+            }
+        }
+
         let video_weak = video_out.downgrade();
         let audio_weak = audio_out.downgrade();
+        let demux_watch = watch.clone();
         demux.connect_pad_added(move |_demux, pad| {
+            // Before the link, so the first push is counted.
+            demux_watch.pad(Stage::DemuxSrc, &format!("tsdemux {} pad", pad.name()), pad);
             let media_type = pad
                 .current_caps()
                 .and_then(|c| c.structure(0).map(|s| s.name().to_string()))
@@ -1246,21 +1612,33 @@ mod splitmux_threading {
         pipeline
             .set_state(gst::State::Playing)
             .expect("pipeline accepts PLAYING");
-        let reached_eos = wait_for_eos(&pipeline, RUN_TIMEOUT);
+        let failure = wait_for_eos_report(&pipeline, RUN_TIMEOUT)
+            .err()
+            .map(|report| format!("{}{report}", watch.report(&pipeline)));
         pipeline.set_state(gst::State::Null).unwrap();
-        assert!(
-            reached_eos,
-            "recording from a single demux thread timed out waiting for EOS (deadlock?)"
-        );
+        if let Some(failure) = failure {
+            let _ = writeln!(
+                std::io::stderr(),
+                "cycle {cycle}/{CYCLES}: timed out waiting for EOS after {RUN_TIMEOUT:?}\n{failure}"
+            );
+            panic!(
+                "cycle {cycle}/{CYCLES}: recording from a single demux thread timed out waiting \
+                 for EOS"
+            );
+        }
+        watch.assert_saw_media(cycle);
 
         // A healthy 5s recording split every 2s yields multiple non-empty fragments.
         let files = recordings(tmp.path(), "rec");
         assert!(
             files.len() >= 2,
-            "expected several recorded fragments, got {:?}",
+            "cycle {cycle}: expected several recorded fragments, got {:?}",
             files
         );
-        assert!(total_bytes(&files) > 0, "recorded fragments were empty");
+        assert!(
+            total_bytes(&files) > 0,
+            "cycle {cycle}: recorded fragments were empty"
+        );
     }
 }
 

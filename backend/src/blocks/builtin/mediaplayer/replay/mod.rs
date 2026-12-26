@@ -42,7 +42,9 @@
 //! own player over the same clip in and out.
 //! A `clips` item may carry an audio `transition` from the clip before it, the
 //! first one a `fade_in_ms` and the last one a `fade_out_ms` (see
-//! [`transition`]).
+//! [`transition`]). In the same places it may carry a `video_transition`,
+//! `video_fade_in` and `video_fade_out` (see [`video_transition`]); `cue`
+//! and `cue_next` take the same in real time.
 //! A `clips` item may name its own `source` (as the player's `source`, in the
 //! same store: the same TAMS gateway and the block's auth, or a local
 //! directory), so one export can mix cameras. The output rate and grid stay
@@ -69,6 +71,9 @@ pub mod still;
 pub mod timeline;
 pub mod track_ids;
 pub mod transition;
+pub mod video_blend;
+pub mod video_gl;
+pub mod video_transition;
 
 use super::bridge::NetworkBuffer;
 use crate::blocks::{
@@ -92,7 +97,8 @@ use strom_types::mediaplayer::{
     START_MODE_PROPERTY,
 };
 use strom_types::replay::{
-    check_transition_ms, ReplayJogGrid, ReplayTarget, ReplayTransition, MAX_LIVE_MARGIN_SET_MS,
+    check_transition_ms, ReplayJogGrid, ReplayTarget, ReplayTransition, ReplayVideoFade,
+    ReplayVideoTransition, MAX_LIVE_MARGIN_SET_MS,
 };
 use strom_types::{FlowId, PropertyValue};
 use tracing::{info, warn};
@@ -340,6 +346,28 @@ struct ClipItem {
     fade_in_ms: Option<i64>,
     /// Audio fade-out, ms (last item).
     fade_out_ms: Option<i64>,
+    /// The video transition into this clip.
+    video_transition: Option<ReplayVideoTransition>,
+    /// Video fade-in (first item).
+    video_fade_in: Option<ReplayVideoFade>,
+    /// Video fade-out (last item).
+    video_fade_out: Option<ReplayVideoFade>,
+}
+
+/// The video transition and fades of a [`ClipItem`], within their limits.
+fn checked_video(
+    video: video_transition::ClipVideo,
+) -> Result<video_transition::ClipVideo, String> {
+    if let Some(t) = &video.transition {
+        t.validate()?;
+    }
+    if let Some(f) = &video.fade_in {
+        f.validate("video_fade_in")?;
+    }
+    if let Some(f) = &video.fade_out {
+        f.validate("video_fade_out")?;
+    }
+    Ok(video)
 }
 
 /// The transition and fades of a [`ClipItem`], within their limits.
@@ -423,6 +451,7 @@ fn validated_clip(
         transition: None,
         fade_in_ms: 0,
         fade_out_ms: 0,
+        video: Default::default(),
     })
 }
 
@@ -446,6 +475,11 @@ fn clips_from_json(json: &str) -> Result<Vec<player::ExportClip>, String> {
             )
             .and_then(|mut clip| {
                 checked_transition(&mut clip, i.transition, i.fade_in_ms, i.fade_out_ms)?;
+                clip.video = checked_video(video_transition::ClipVideo {
+                    transition: i.video_transition,
+                    fade_in: i.video_fade_in,
+                    fade_out: i.video_fade_out,
+                })?;
                 Ok(clip)
             })
             .map_err(|e| format!("{} item {}: {}", CLIPS_PROPERTY, n, e))
@@ -814,7 +848,9 @@ pub(crate) fn skip_for_missing_elements(what: &str) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod live_video;
     pub(crate) mod transitions;
+    mod video_transitions;
 
     use super::*;
 
@@ -1006,12 +1042,25 @@ pub(crate) mod tests {
         bframes: u32,
         base: i64,
     ) {
+        write_segments_sized(root, dir, pattern, absolute, bframes, base, (320, 240));
+    }
+
+    /// The same with pictures of `width` x `height`.
+    fn write_segments_sized(
+        root: &std::path::Path,
+        dir: &str,
+        pattern: &str,
+        absolute: bool,
+        bframes: u32,
+        base: i64,
+        (width, height): (u32, u32),
+    ) {
         let p = gst::parse::launch(&format!(
             "videotestsrc num-buffers=25 pattern={} ! \
-             video/x-raw,width=320,height=240,framerate=25/1 ! \
+             video/x-raw,width={},height={},framerate=25/1 ! \
              x264enc bframes={} key-int-max=25 ! h264parse ! mpegtsmux ! \
              appsink name=sink sync=false",
-            pattern, bframes
+            pattern, width, height, bframes
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
@@ -1124,6 +1173,19 @@ pub(crate) mod tests {
         frames
     }
 
+    /// Current and pending state of `pipeline` and every element in it,
+    /// without waiting for a state change.
+    fn element_states(pipeline: &gst::Pipeline) -> String {
+        std::iter::once(pipeline.clone().upcast::<gst::Element>())
+            .chain(pipeline.iterate_recurse().into_iter().flatten())
+            .map(|e| {
+                let (result, current, pending) = e.state(gst::ClockTime::ZERO);
+                format!("{}={current:?}/{pending:?} ({result:?})", e.name())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// GL frames from the player's decode pipeline convert in the flow: the
     /// decode session shares the flow's GL context through
     /// `context_forward::install`. Without it `vtdec_hw` makes a GL context
@@ -1138,6 +1200,9 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(target_os = "macos", ignore = "fails on the macOS CI runner, #1495")]
     fn gl_frames_from_the_decode_pipeline_convert_in_the_flow() {
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+
         gst::init().unwrap();
         if ["vtdec_hw", "glcolorconvert", "gldownload", "x264enc"]
             .iter()
@@ -1195,6 +1260,17 @@ pub(crate) mod tests {
             .unwrap()
             .downcast::<gst_app::AppSink>()
             .unwrap();
+        // Buffer counts along the way, to say where frames stopped (#1495).
+        let appsrc = &elements["gl_context_test:appsrc_video"];
+        let pushed = decode::session_watch::count_buffers(&appsrc.static_pad("src").unwrap());
+        let convert = consumer
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == "glcolorconvert"))
+            .unwrap();
+        let converted = decode::session_watch::count_buffers(&convert.static_pad("src").unwrap());
+        let at_sink = decode::session_watch::count_buffers(&sink.static_pad("sink").unwrap());
         let bus = pipeline.bus().unwrap();
         let handler = (built.bus_message_handler.unwrap())(
             &bus,
@@ -1243,6 +1319,35 @@ pub(crate) mod tests {
             "the 30 s deadline"
         };
         let elapsed_ms = started.elapsed().as_millis();
+        // Read before the teardown: the counts and states as they were when
+        // the loop ended.
+        let sessions: Vec<String> = decode::session_watch::take(Some(appsrc))
+            .iter()
+            .map(|s| {
+                let decoded = s.decoded.load(Ordering::Relaxed);
+                let states = s
+                    .pipeline
+                    .upgrade()
+                    .map_or_else(|| "pipeline gone".to_string(), |p| element_states(&p));
+                format!("{{buffers at the decoder's src pad {decoded}; {states}}}")
+            })
+            .collect();
+        let stopped_at = format!(
+            "decode sessions {sessions:?}, buffers from the player's appsrc {}, \
+             after glcolorconvert {}, at the sink {}, flow states: {}",
+            pushed.load(Ordering::Relaxed),
+            converted.load(Ordering::Relaxed),
+            at_sink.load(Ordering::Relaxed),
+            element_states(&pipeline)
+        );
+        if frames != 50 {
+            // Said before the teardown, which may hang on a stalled element,
+            // and past libtest's capture.
+            let _ = writeln!(
+                std::io::stderr(),
+                "#1495 {frames} of 50 frames: {stopped_at}"
+            );
+        }
         pipeline.set_state(gst::State::Null).unwrap();
         bus.disconnect(handler);
 
@@ -1256,7 +1361,7 @@ pub(crate) mod tests {
             frames, 50,
             "frames that reached the flow's sink: ended by {ended} after {elapsed_ms} ms, \
              first PTS {first_pts:?}, last PTS {last_pts:?}, \
-             bus warnings {warnings:?}"
+             bus warnings {warnings:?}, {stopped_at}"
         );
     }
 
@@ -1782,10 +1887,39 @@ pub(crate) mod tests {
         );
         let play_rt = play_rt as u64;
         let end_rt = play_rt + (END - FIRST) * FRAME;
+        // (late ticks, misses) of the player so far.
+        let behind = || -> (u64, u64) {
+            tl.diagnostics()
+                .angles
+                .iter()
+                .fold((0, 0), |(l, m), a| (l + a.late_ticks, m + a.misses))
+        };
+        // Read one tick before play, to leave the cue out of the play window
+        // (#1775). The sink queues the pictures meanwhile.
+        let lead = (play_rt as i64 - FRAME as i64 - tl.now_rt()).max(0) as u64;
+        std::thread::sleep(std::time::Duration::from_nanos(lead));
+        let (late_before, misses_before) = behind();
+        // About -20 ms on time. Nearer 0 or above, the sleep overshot, and
+        // late ticks and misses early in the window are counted before it.
+        let read_ms = (tl.now_rt() - play_rt as i64) / 1_000_000;
+        // Ticks skipped in the window, told by the PTS jumping more than one
+        // frame: how many jumps, and the largest in frames.
+        let mut last_tick = play_rt - FRAME;
+        let mut jumps = 0;
+        let mut largest_jump = 0u64;
         let mut ticks = 0;
         let mut before = BASE + FIRST * FRAME;
         loop {
             let (pts, tai) = pull();
+            if pts >= play_rt {
+                // Cut at the end of the window.
+                let step = pts.min(end_rt).saturating_sub(last_tick) / FRAME;
+                if step > 1 {
+                    jumps += 1;
+                    largest_jump = largest_jump.max(step);
+                }
+                last_tick = pts;
+            }
             if pts >= end_rt {
                 break;
             }
@@ -1800,21 +1934,27 @@ pub(crate) mod tests {
             }
             before = tai;
         }
-        // Counted since the pipeline started, the cue before play included.
-        let angles = tl.diagnostics().angles;
-        let late_ticks: u64 = angles.iter().map(|a| a.late_ticks).sum();
-        let misses: u64 = angles.iter().map(|a| a.misses).sum();
+        // The totals are counted since the pipeline started, the cue before
+        // play included.
+        let (late_ticks, misses) = behind();
+        let late_in_window = late_ticks - late_before;
+        let misses_in_window = misses - misses_before;
         let seen = format!(
             "real-time playback, {case}: {ticks} of {} ticks seen, \
-             late_ticks={late_ticks}, misses={misses}",
+             late_ticks={late_ticks}, misses={misses}; start read at \
+             {read_ms} ms from play; in the play window: \
+             late_ticks={late_in_window}, misses={misses_in_window}, \
+             PTS jumps over one frame={jumps}, largest={largest_jump} frames",
             END - FIRST
         );
         // The macOS runner wakes the player late, and one late wake-up skips
-        // several ticks. Seen there, of 135: 39 and 40 (counters not yet
-        // reported), 47 with the missing frames (late_ticks=32, misses=14) and
-        // 57 with complete segments (late_ticks=30, misses=0). 25 leaves 14
-        // ticks under the lowest of these (#1715, #1490).
-        let floor = if cfg!(target_os = "macos") { 25 } else { 100 };
+        // several ticks. Lowest counts seen there, of 135 (#1775): 18 with the
+        // missing frames (late_ticks=34, misses=9) and 15 with complete
+        // segments (late_ticks=35, misses=0). With the play window counted
+        // apart, 45 ticks had misses=22 there, within the 44 ticks of the
+        // holes, and 59 complete ones had misses=0. 10 leaves 5 ticks under
+        // the lowest (#1490).
+        let floor = if cfg!(target_os = "macos") { 10 } else { 100 };
         assert!(ticks >= floor, "{seen}");
         // Not `eprintln!`: the log of a passing test must show it (#1715).
         writeln!(std::io::stderr(), "{seen}").unwrap();
@@ -3382,10 +3522,25 @@ pub(crate) mod tests {
         root: &std::path::Path,
         dir: &str,
         hz: u32,
+        size: (u32, u32),
+        shape: (u32, u64),
+        missing: &[(usize, std::ops::Range<u64>)],
+        volume: f64,
+    ) -> Option<()> {
+        write_av_segments_pattern(root, dir, hz, size, shape, missing, volume, "smpte")
+    }
+
+    /// The same of videotestsrc `pattern`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_av_segments_pattern(
+        root: &std::path::Path,
+        dir: &str,
+        hz: u32,
         (width, height): (u32, u32),
         (fps, secs): (u32, u64),
         missing: &[(usize, std::ops::Range<u64>)],
         volume: f64,
+        pattern: &str,
     ) -> Option<()> {
         const BASE: i64 = 1_800_000_000_000_000_000;
         let per_segment = u64::from(fps) * secs;
@@ -3419,7 +3574,7 @@ pub(crate) mod tests {
         let mut video = Vec::new();
         for i in 0..4usize {
             let p = gst::parse::launch(&format!(
-                "videotestsrc name=src num-buffers={per_segment} ! \
+                "videotestsrc name=src pattern={pattern} num-buffers={per_segment} ! \
                  video/x-raw,width={width},height={height},framerate={fps}/1 ! \
                  x264enc bframes=2 key-int-max={per_segment} \
                  option-string=\"keyint={per_segment}:min-keyint={per_segment}:scenecut=0\" ! \

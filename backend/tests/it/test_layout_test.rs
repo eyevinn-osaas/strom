@@ -4,7 +4,7 @@
 //! tests never run, without a word.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn rs_stems(dir: &Path) -> BTreeSet<String> {
     std::fs::read_dir(dir)
@@ -78,6 +78,11 @@ fn no_test_in_the_shared_binary_ends_the_process() {
 /// socket, so they need no `serial(srt)`: `(file, function, why)`. A function
 /// is `"*"` for every test in the file.
 const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
+    (
+        "bus_message_redaction_test.rs",
+        "bus_texts_are_sent_without_the_srt_passphrase",
+        "audiotestsrc to fakesink; the srt:// URI is only text in posted bus messages",
+    ),
     ("srt_uri_key_without_value_test.rs", "*", "builds only"),
     ("srt_uri_validation_test.rs", "*", "builds only"),
     (
@@ -139,6 +144,11 @@ const SRT_WITHOUT_SOCKET: &[(&str, &str, &str)] = &[
         "srt_relay_test.rs",
         "*",
         "rewrites the URI at build; the three that start a flow carry the key",
+    ),
+    (
+        "start_error_names_block_test.rs",
+        "*",
+        "the URIs are texts a stand-in posts; no SRT element",
     ),
 ];
 
@@ -205,6 +215,149 @@ fn every_srt_test_is_serialised() {
          that opens an SRT socket takes the key. One that only builds a block goes in \
          SRT_WITHOUT_SOCKET in test_layout_test.rs, with the reason."
     );
+}
+
+/// The string literals between an opening bracket, which `code` starts after,
+/// and the bracket that closes it, with the whole of that argument text.
+fn call_arguments(code: &str) -> (&str, Vec<&str>) {
+    let mut literals = Vec::new();
+    let mut depth = 0usize;
+    let mut string_start = None;
+    let mut escaped = false;
+    for (i, c) in code.char_indices() {
+        if let Some(start) = string_start {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                literals.push(&code[start..i]);
+                string_start = None;
+            }
+            continue;
+        }
+        match c {
+            '"' => string_start = Some(i + 1),
+            '(' => depth += 1,
+            ')' if depth == 0 => return (&code[..i], literals),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    (code, literals)
+}
+
+fn names_an_issue(reason: &str) -> bool {
+    reason
+        .split('#')
+        .skip(1)
+        .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The lines of `text` with a CI skip or a macOS `ignore`, each with whether
+/// its reason, the last string literal in it, names an issue. A match on the
+/// text, so it does not see a reason passed in a constant.
+fn skip_reasons(text: &str) -> Vec<(usize, bool)> {
+    let code: Vec<&str> = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("//") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect();
+    let code = code.join("\n");
+    let mut found = Vec::new();
+    for needle in ["skip_known_ci_failure(", "cfg_attr("] {
+        for (at, _) in code.match_indices(needle) {
+            if code[..at].ends_with("fn ") {
+                continue;
+            }
+            let (arguments, literals) = call_arguments(&code[at + needle.len()..]);
+            if needle == "cfg_attr("
+                && !(arguments.contains("target_os = \"macos\"") && arguments.contains("ignore"))
+            {
+                continue;
+            }
+            let named = literals.last().is_some_and(|r| names_an_issue(r));
+            found.push((code[..at].matches('\n').count() + 1, named));
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+fn rs_files_under(dir: &Path, files: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            rs_files_under(&path, files);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// A test that is skipped or ignored on a runner is off until someone takes it
+/// back, so its reason names the issue that tracks that (#1438). Whether the
+/// issue is still open cannot be checked here.
+#[test]
+fn every_skip_reason_names_an_issue() {
+    let backend = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rs_files_under(&backend.join("src"), &mut files);
+    rs_files_under(&backend.join("tests"), &mut files);
+
+    let mut seen = 0;
+    let mut missing = Vec::new();
+    for path in files {
+        if path.ends_with("test_layout_test.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let file = path.strip_prefix(backend).unwrap_or(&path).display();
+        for (line, named) in skip_reasons(&text) {
+            seen += 1;
+            if !named {
+                missing.push(format!("{file}:{line}"));
+            }
+        }
+    }
+    assert!(seen > 0, "no skip found: this check no longer sees them");
+    missing.sort_unstable();
+    assert!(
+        missing.is_empty(),
+        "skips whose reason names no issue (#1438): {missing:?}. Put `#<number>` of an open \
+         issue in the reason of the `skip_known_ci_failure` call or the macOS `ignore`; open \
+         one if none exists."
+    );
+}
+
+/// The check above reads the reason, not the rest of the call.
+#[test]
+fn skip_reason_check_reads_the_reason() {
+    let named = [
+        r##"common::skip_known_ci_failure(&["macos"], "panics (add_elst_info); twice, #1")"##,
+        r##"#[cfg_attr(target_os = "macos", ignore = "fails on the runner, #1")]"##,
+    ];
+    for code in named {
+        assert_eq!(skip_reasons(code), [(1, true)], "{code}");
+    }
+    let unnamed = [
+        r##"common::skip_known_ci_failure(&["macos"], "fails") // #1"##,
+        r##"common::skip_known_ci_failure(
+            &["macos"],
+            "fails",
+        ) { log("#1") }"##,
+        r##"#[cfg_attr(target_os = "macos", ignore)]"##,
+    ];
+    for code in unnamed {
+        assert_eq!(skip_reasons(code), [(1, false)], "{code}");
+    }
 }
 
 /// Test functions in a GL-probing file of `tests/it/` that do not probe GL

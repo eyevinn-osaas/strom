@@ -1,0 +1,482 @@
+//! Offline: the video transitions and fades of an export's clips.
+//!
+//! As with the audio ([`super::transitions`]), each join is planned at the
+//! start of its outgoing clip. The pictures the transition needs that the
+//! export does not show by itself (the incoming clip's before its In, the
+//! outgoing one's after its Out) are decoded then, from each clip's own
+//! source and into the memory the player chose. The export then replaces the
+//! picture of each frame in a transition with the blend. No frame is added or
+//! removed, so the timing is as without.
+//!
+//! Where the two clips differ in picture size only, the output stays in the
+//! outgoing clip's layout for the whole transition and the incoming pictures
+//! are fitted into it, so the size changes once, on the first frame after the
+//! transition.
+
+use super::transitions::{clip_ticks, EdgeSource, PREROLL_LIST_NS};
+use super::*;
+use crate::blocks::builtin::mediaplayer::replay::grid::FrameGrid;
+use crate::blocks::builtin::mediaplayer::replay::timeline::Applied;
+use crate::blocks::builtin::mediaplayer::replay::transition::recorded_beyond;
+use crate::blocks::builtin::mediaplayer::replay::video_blend;
+use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter};
+use crate::blocks::builtin::mediaplayer::replay::video_transition::{
+    frames_of_ms, rgb, Composite, Room, VideoFade, Window,
+};
+use strom_types::replay::ReplayVideoTransitionType;
+
+/// What an export does to the pictures besides showing each clip.
+#[derive(Default)]
+pub(super) struct VideoShaper {
+    joins: Vec<VideoJoin>,
+    fade_in: Option<VideoFade>,
+    fade_out: Option<VideoFade>,
+    /// The first output frame free of the latest transition or fade-in.
+    done: i64,
+    /// Made on the first blend of pictures in device memory.
+    gl: Option<GlBlender>,
+    /// Made on the first picture in device memory to be fitted.
+    fitter: Option<GlFitter>,
+}
+
+/// One transition: its window and, per output frame, the picture of the clip
+/// the export does not show on that frame.
+struct VideoJoin {
+    window: Window,
+    other: HashMap<i64, gst::Buffer>,
+    outgoing_caps: gst::Caps,
+    incoming_caps: gst::Caps,
+    /// The two differ in picture size: the incoming pictures are fitted into
+    /// the outgoing layout, which the output keeps for the window.
+    fit: bool,
+}
+
+/// The decoded pictures of a source around an instant.
+#[derive(Clone)]
+pub(super) struct Pictures {
+    /// By source time, ns.
+    pub(super) frames: BTreeMap<i64, gst::Buffer>,
+    /// The recorded ranges, in audio samples of source time.
+    pub(super) recorded: Vec<(i64, i64)>,
+    pub(super) caps: Option<gst::Caps>,
+}
+
+impl Pictures {
+    /// The picture at `t`: the last that has started, else the first.
+    pub(super) fn at(&self, t: i64) -> Option<gst::Buffer> {
+        self.frames
+            .range(..=t)
+            .next_back()
+            .or_else(|| self.frames.iter().next())
+            .map(|(_, b)| b.clone())
+    }
+
+    /// The whole output frames of `step_ns` of source time there are media
+    /// for, after `at` (`after`) or before it.
+    pub(super) fn media_frames(&self, at: i64, after: bool, step_ns: f64) -> i64 {
+        let samples = recorded_beyond(&self.recorded, audio::sample_of(at), after);
+        (audio::ns_of(samples) as f64 / step_ns).floor() as i64
+    }
+}
+
+impl VideoShaper {
+    /// The layout the output is held in on frame `k`, when that frame is in
+    /// a transition between two picture sizes.
+    pub(super) fn layout(&self, k: i64) -> Option<&gst::Caps> {
+        self.joins
+            .iter()
+            .find(|j| j.window.composite(k).is_some())
+            .filter(|j| j.fit)
+            .map(|j| &j.outgoing_caps)
+    }
+
+    /// The picture of output frame `k`, in `caps`, of which `shown` (in
+    /// `shown_caps`) is what the clip playing has.
+    pub(super) fn apply(
+        &mut self,
+        player: &ReplayPlayer,
+        k: i64,
+        shown: &gst::Buffer,
+        shown_caps: &gst::Caps,
+        caps: &gst::Caps,
+    ) -> Result<gst::Buffer, Option<String>> {
+        let join = self.joins.iter().find(|j| j.window.composite(k).is_some());
+        let mut op = join.and_then(|j| j.window.composite(k)).unwrap_or_default();
+        // The list's own fade goes on top of a transition's.
+        op.tints[1] = self
+            .fade_out
+            .and_then(|f| f.tint(k))
+            .or_else(|| self.fade_in.and_then(|f| f.tint(k)));
+        if op == Composite::default() && same_layout(shown_caps, caps) {
+            return Ok(shown.clone());
+        }
+        let shown = fit_picture(&mut self.fitter, player, shown_caps, caps, shown).map_err(Some)?;
+        let incoming_shown = join.is_some_and(|j| k >= j.window.boundary);
+        let other = match join.and_then(|j| j.other.get(&k).map(|b| (j, b))) {
+            Some((j, b)) => {
+                let from = if incoming_shown {
+                    &j.outgoing_caps
+                } else {
+                    &j.incoming_caps
+                };
+                Some(fit_picture(&mut self.fitter, player, from, caps, b).map_err(Some)?)
+            }
+            None => None,
+        };
+        if op == Composite::default() {
+            return Ok(shown);
+        }
+        let (mut first, mut second) = (shown.clone(), shown);
+        if let Some(other) = other {
+            if op.blend.is_some() {
+                if incoming_shown {
+                    first = other;
+                } else {
+                    second = other;
+                }
+            } else {
+                first = other.clone();
+                second = other;
+            }
+        }
+        blend_pictures(&mut self.gl, player, caps, &first, &second, &op).map_err(Some)
+    }
+}
+
+/// The memory pictures in `caps` are in.
+pub(super) fn caps_memory(caps: &gst::Caps) -> FrameMemory {
+    let feature = |name: &str| caps.features(0).is_some_and(|f| f.contains(name));
+    [FrameMemory::Cuda, FrameMemory::Gl]
+        .into_iter()
+        .find(|m| m.feature().is_some_and(feature))
+        .unwrap_or(FrameMemory::System)
+}
+
+/// Whether pictures in `a` and in `b`, of two layouts, differ in a way that
+/// fitting one into the other covers: in size, not in memory or format, and
+/// neither is interlaced (scaling would mix the fields).
+fn fittable(a: &gst::Caps, b: &gst::Caps) -> bool {
+    let progressive_nv12 = |caps: &gst::Caps| {
+        gst_video::VideoInfo::from_caps(caps).is_ok_and(|i| {
+            i.format() == gst_video::VideoFormat::Nv12
+                && i.interlace_mode() == gst_video::VideoInterlaceMode::Progressive
+        })
+    };
+    caps_memory(a) == caps_memory(b) && progressive_nv12(a) && progressive_nv12(b)
+}
+
+/// `picture`, in `from`, as a picture in the layout of `to`: itself when it
+/// is in that layout, else scaled into it with its proportions kept and black
+/// borders, on the CPU for system memory, else in GL with the fitter `gl`
+/// (made on first use).
+pub(super) fn fit_picture(
+    gl: &mut Option<GlFitter>,
+    player: &ReplayPlayer,
+    from: &gst::Caps,
+    to: &gst::Caps,
+    picture: &gst::Buffer,
+) -> Result<gst::Buffer, String> {
+    if same_layout(from, to) {
+        return Ok(picture.clone());
+    }
+    if !fittable(from, to) {
+        return Err(format!(
+            "video transition: cannot fit {} into {}",
+            layout_name(from),
+            layout_name(to)
+        ));
+    }
+    let memory = caps_memory(to);
+    if memory == FrameMemory::System {
+        let info = |caps: &gst::Caps| {
+            gst_video::VideoInfo::from_caps(caps).map_err(|e| format!("video transition: {}", e))
+        };
+        return video_blend::fit(picture, &info(from)?, &info(to)?);
+    }
+    if gl.as_ref().is_none_or(|g| !g.takes(from, to)) {
+        let anchor = player
+            .appsrc
+            .upgrade()
+            .ok_or_else(|| "the output is gone".to_string())?;
+        let fitter = GlFitter::new(from, to, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        *gl = Some(fitter);
+    }
+    match gl.as_mut() {
+        Some(gl) => gl.fit(picture),
+        None => Err("no GL fitter".to_string()),
+    }
+}
+
+/// The picture `op` makes of `first` and `second`, both in `caps`: on the CPU
+/// for system memory, else in GL, with the blender `gl` (made on first use).
+pub(super) fn blend_pictures(
+    gl: &mut Option<GlBlender>,
+    player: &ReplayPlayer,
+    caps: &gst::Caps,
+    first: &gst::Buffer,
+    second: &gst::Buffer,
+    op: &Composite,
+) -> Result<gst::Buffer, String> {
+    let memory = caps_memory(caps);
+    if memory == FrameMemory::System {
+        let info = gst_video::VideoInfo::from_caps(caps)
+            .map_err(|e| format!("video transition: {}", e))?;
+        return video_blend::blend(first, second, &info, op);
+    }
+    if gl.as_ref().is_none_or(|g| !g.takes(caps)) {
+        let anchor = player
+            .appsrc
+            .upgrade()
+            .ok_or_else(|| "the output is gone".to_string())?;
+        let blender = GlBlender::new(caps, memory, Some(anchor.upcast_ref()), &player.threads)?;
+        *gl = Some(blender);
+    }
+    match gl.as_mut() {
+        Some(gl) => gl.blend(first, second, op),
+        None => Err("no GL blender".to_string()),
+    }
+}
+
+impl ReplayPlayer {
+    /// Clip `n` starts on output frame `k` as `applied`: set up its fade-in,
+    /// the transition to the clip after it, or its fade-out.
+    pub(super) fn plan_clip_video(
+        &self,
+        shaper: &mut VideoShaper,
+        n: usize,
+        applied: &Applied,
+        k: i64,
+        (on, od): (u32, u32),
+    ) -> Result<(), Option<String>> {
+        let item = &self.clips[n];
+        let (Some(region), Some(bounds)) = (applied.region, self.timeline.bounds()) else {
+            return Ok(());
+        };
+        let clip_end = region.end.min(bounds.end).max(region.start + 1);
+        let ticks = clip_ticks(clip_end - applied.tai, applied.speed, k, on, od);
+        let end = k + ticks;
+        shaper.joins.retain(|j| j.window.end > k);
+        if let Some(f) = item.video.fade_in.as_ref().filter(|_| n == 0) {
+            let over = k + frames_of_ms(f.duration_ms, on, od).min(ticks);
+            shaper.fade_in = Some(VideoFade {
+                start: k,
+                end: over,
+                rising: true,
+                color: rgb(f.color.as_deref()),
+            });
+            shaper.done = over;
+        }
+        let Some(next) = self.clips.get(n + 1) else {
+            shaper.fade_out = item.video.fade_out.as_ref().map(|f| {
+                let len = frames_of_ms(f.duration_ms, on, od).min(ticks);
+                // It waits for a fade-in or transition still running, and
+                // still ends the export on its colour.
+                let start = if len > 0 {
+                    (end - len).max(shaper.done.max(k).min(end - 1))
+                } else {
+                    end
+                };
+                VideoFade {
+                    start,
+                    end,
+                    rising: false,
+                    color: rgb(f.color.as_deref()),
+                }
+            });
+            return Ok(());
+        };
+        let Some(spec) = &next.video.transition else {
+            return Ok(());
+        };
+        let len = frames_of_ms(spec.duration_ms, on, od);
+        if len < 1 || spec.kind == ReplayVideoTransitionType::Cut {
+            return Ok(());
+        }
+        let Some((base, open)) = &self.clip_open else {
+            return Ok(());
+        };
+        let open_side = |side: &ExportClip| {
+            self.edge_source(open.as_ref(), side.source.as_deref().unwrap_or(base))
+        };
+        let fail = |n: usize| move |e: String| format!("clip {}: video: {}", n, e);
+        let period_ns = od as f64 * 1e9 / on as f64;
+        let (out_step, in_step) = (period_ns * applied.speed, period_ns * next.clip.speed);
+        // One frame more than a transition can reach, each way.
+        let reach = |step: f64| (step * (len + 1) as f64).ceil() as i64;
+
+        let outgoing = open_side(item)?;
+        let out_offset = outgoing.offset_ns();
+        let out_at = clip_end - out_offset;
+        let after = self
+            .read_pictures(
+                &outgoing,
+                out_at - reach(out_step),
+                out_at + reach(out_step),
+                (on, od),
+            )
+            .map_err(|e| e.map(fail(n)))?;
+        let incoming = open_side(next)?;
+        let in_at = Self::in_source_ns(&incoming, &next.clip, (on, od))?;
+        let before = self
+            .read_pictures(
+                &incoming,
+                in_at - reach(in_step),
+                in_at + reach(in_step),
+                (on, od),
+            )
+            .map_err(|e| e.map(fail(n + 1)))?;
+        // Pictures that differ in more than their size are not blended: a
+        // cut.
+        let (Some(outgoing_caps), Some(incoming_caps)) = (&after.caps, &before.caps) else {
+            return Ok(());
+        };
+        let fit = !same_layout(outgoing_caps, incoming_caps);
+        if fit && !fittable(outgoing_caps, incoming_caps) {
+            return Ok(());
+        }
+        let next_len = match (in_point_tai(&next.clip), out_point_tai(&next.clip)) {
+            (Some(a), Some(b)) => clip_ticks((b - a).max(1), next.clip.speed, end, on, od),
+            _ => return Ok(()),
+        };
+        let room = Room {
+            in_media: before.media_frames(in_at, false, in_step),
+            out_media: after.media_frames(out_at, true, out_step),
+            not_before: shaper.done.max(k),
+            next_end: end + next_len,
+        };
+        let Some(window) = Window::new(spec, end, room, (on, od)) else {
+            return Ok(());
+        };
+        let mut other = HashMap::new();
+        for f in window.start..window.end {
+            let Some(op) = window.composite(f) else {
+                continue;
+            };
+            let incoming_shown = f >= end;
+            if op.blend.is_none() && op.incoming == incoming_shown {
+                continue;
+            }
+            let picture = if incoming_shown {
+                // The outgoing clip goes on past its Out, on the cursor it
+                // had.
+                let run = tick_rt(f, on, od) - tick_rt(k, on, od);
+                let t = applied.tai + (applied.speed * run as f64).round() as i64;
+                after.at(t - out_offset)
+            } else {
+                let run = tick_rt(end, on, od) - tick_rt(f, on, od);
+                before.at(in_at - (next.clip.speed * run as f64).round() as i64)
+            };
+            let Some(picture) = picture else {
+                return Ok(());
+            };
+            other.insert(f, picture);
+        }
+        debug!(
+            "Replay {}: video transition into clip {}: boundary at frame {}, {:?}",
+            self.block_id,
+            n + 1,
+            end,
+            window
+        );
+        shaper.done = window.end;
+        shaper.joins.push(VideoJoin {
+            window,
+            other,
+            outgoing_caps: outgoing_caps.clone(),
+            incoming_caps: incoming_caps.clone(),
+            fit,
+        });
+        Ok(())
+    }
+
+    /// Decode the pictures of the segments of `source` in `[lo, hi)` (source
+    /// time). A segment that does not decode counts as not recorded.
+    pub(super) fn read_pictures(
+        &self,
+        source: &EdgeSource,
+        lo: i64,
+        hi: i64,
+        rate: (u32, u32),
+    ) -> Result<Pictures, Option<String>> {
+        let info = source.request(source.index.info())?;
+        // Listed from well before `lo`, for the segment that holds it.
+        let segs = source.request(source.index.list(lo - PREROLL_LIST_NS, hi))?;
+        let container = info.container.as_deref();
+        let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
+        let mut decoder =
+            SegmentDecoder::with_memory(self.decoder, self.frame_memory(), anchor.as_ref())
+                .with_threads(self.threads.clone());
+        let mut pictures = Pictures {
+            frames: BTreeMap::new(),
+            recorded: Vec::new(),
+            caps: None,
+        };
+        for seg in segs.iter().filter(|s| s.end_ns > lo && s.start_ns < hi) {
+            if !self.alive() {
+                return Err(None);
+            }
+            let bytes = Arc::new(source.request(source.index.fetch(seg))?);
+            let timeout = decode_timeout(seg.duration_ns());
+            let decoded = match decoder.decode(bytes, container, timeout) {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(
+                        "Replay {}: segment {} has no picture for a transition: {}",
+                        self.block_id, seg.object_id, e
+                    );
+                    continue;
+                }
+            };
+            let (n, d) = caps_frame_rate(&decoded.caps).unwrap_or(rate);
+            let Some(grid) = FrameGrid::new(n, d, seg.first_sample_tai()) else {
+                continue;
+            };
+            pictures
+                .frames
+                .extend(map_to_grid(seg, &grid, decoded.frames, decoded.first_pts));
+            pictures
+                .recorded
+                .push((audio::sample_of(seg.start_ns), audio::sample_of(seg.end_ns)));
+            pictures.caps = Some(decoded.caps);
+        }
+        Ok(pictures)
+    }
+}
+
+fn out_point_tai(clip: &Clip) -> Option<i64> {
+    let at = &clip.out;
+    match (&at.t, &at.utc) {
+        (Some(t), _) => t.trim().parse().ok(),
+        (None, Some(u)) => strom_types::tai::parse_utc(u).map(strom_types::tai::utc_to_tai_ns),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a difference in size is fitted: other memory, another format or
+    /// interlaced pictures stay a cut.
+    #[test]
+    fn only_a_difference_in_size_is_fitted() {
+        gst::init().unwrap();
+        let caps = |width: i32, format: &str, mode: &str| {
+            gst::Caps::builder("video/x-raw")
+                .field("format", format)
+                .field("width", width)
+                .field("height", 240i32)
+                .field("framerate", gst::Fraction::new(25, 1))
+                .field("interlace-mode", mode)
+                .build()
+        };
+        let small = caps(320, "NV12", "progressive");
+        assert!(fittable(&small, &caps(640, "NV12", "progressive")));
+        assert!(!fittable(&small, &caps(640, "I420", "progressive")));
+        assert!(!fittable(&small, &caps(640, "NV12", "interleaved")));
+        let mut cuda = caps(640, "NV12", "progressive");
+        cuda.make_mut()
+            .set_features_simple(Some(gst::CapsFeatures::new(["memory:CUDAMemory"])));
+        assert!(!fittable(&small, &cuda));
+    }
+}

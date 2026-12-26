@@ -38,6 +38,7 @@ use super::decode::{
     pick_decoder, DecodeError, FrameMemory, PipelineThreads, SegmentDecoder, AUDIO_PREROLL,
 };
 use super::source::{Segment, SourceIndex};
+use super::video_transition::ClipVideo;
 
 /// How much of a looping cue's start stays decoded (source time).
 const LOOP_HEAD_NS: i64 = 2 * S;
@@ -70,7 +71,9 @@ use tracing::{debug, info, warn};
 
 mod lane;
 mod live_transitions;
+mod live_video;
 mod transitions;
+mod video;
 
 pub use lane::SWITCH_TIMEOUT;
 use lane::{Lane, Lanes, Settle, SourceFacts};
@@ -302,6 +305,8 @@ pub struct ExportClip {
     pub fade_in_ms: i64,
     /// Fade-out to the out point, ms; used on the last clip only.
     pub fade_out_ms: i64,
+    /// The video transition and fades.
+    pub video: ClipVideo,
 }
 
 /// What a player outputs: at which rate, and paced how.
@@ -1150,6 +1155,7 @@ impl ReplayPlayer {
         let mut track_out = self.track_appsrcs.get().map(|a| TrackOutputs::new(a));
         // The clips' transitions and fades.
         let mut transitions = live_transitions::LiveTransitions::default();
+        let mut picture = live_video::LiveVideo::default();
 
         // Output tick period.
         let fd = 1e9 * od_ as f64 / on as f64;
@@ -1376,7 +1382,31 @@ impl ReplayPlayer {
                     video_info = gst_video::VideoInfo::from_caps(&next).ok();
                     out_caps = next;
                 }
-                let out = out_buffer(b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
+                // The transition or fade of this tick, if any. `last` keeps
+                // the clip's own picture.
+                let line = want_group.zip(self.timeline.audio_line(rt));
+                let b = match line {
+                    Some((tai, line)) => picture.apply(
+                        &self,
+                        &live_video::VideoTick {
+                            rt,
+                            rate: (on, od_),
+                            tai,
+                            speed,
+                            seq: item,
+                            switching,
+                            has_picture: hit.is_some(),
+                            line,
+                        },
+                        b,
+                        &out_caps,
+                    ),
+                    None => {
+                        picture = Default::default();
+                        b.clone()
+                    }
+                };
+                let out = out_buffer(&b, rt, fd as i64, *shown_tai, &grid, &tai_caps);
                 let pushed = appsrc.push_buffer(out);
                 if let Some(t) = hit {
                     self.timeline.note_pushed(rt, t.saturating_add(offset));
@@ -1496,6 +1526,9 @@ impl ReplayPlayer {
         let mut video_info = gst_video::VideoInfo::from_caps(&caps).ok();
         appsrc()?.set_caps(Some(&caps));
         let mut out_caps = caps.clone();
+        // The layout of the clip's own picture: the output's, except during
+        // a transition between two picture sizes.
+        let mut clip_caps = caps.clone();
         // The audio output, if the block has one: one buffer per tick, the
         // sample clock running on across the clips.
         let mut audio_out = self.audio_appsrc.get().and_then(|w| w.upgrade()).map(|a| {
@@ -1504,6 +1537,7 @@ impl ReplayPlayer {
         });
         // The clips' transitions and fades.
         let mut shaper = transitions::Shaper::default();
+        let mut picture = video::VideoShaper::default();
         let tai_caps = gst::Caps::builder("timestamp/x-tai").build();
         let period_ns = grid.frame_ns().ceil() as i64;
         let mut last_frame: Option<i64> = None;
@@ -1555,6 +1589,7 @@ impl ReplayPlayer {
             if audio_out.is_some() {
                 self.plan_clip_audio(&mut shaper, n, &applied, k, (on, od))?;
             }
+            self.plan_clip_video(&mut picture, n, &applied, k, (on, od))?;
             let tracks = audio::TrackMask::of(item.audio_tracks.as_deref());
             // As in playback: heard at exactly 1x, silent at any other speed.
             let heard = (applied.speed - 1.0).abs() < 1e-9;
@@ -1628,7 +1663,8 @@ impl ReplayPlayer {
                 }
                 // A clip from a source of another size (`layout_changes`
                 // on; off, the preflight refused it): the output goes on in
-                // the new layout from this picture, as in playback.
+                // the new layout from this picture, as in playback, or after
+                // the transition that fits the two.
                 let shown_caps = {
                     let cur = self.current();
                     let d = lock(&cur.decoded);
@@ -1637,19 +1673,25 @@ impl ReplayPlayer {
                     d.caps_at(ft)
                         .or_else(|| (!repeat).then(|| lock(&cur.caps).clone()).flatten())
                 };
+                if let Some(c) = shown_caps.filter(|c| *c != clip_caps) {
+                    video_info = gst_video::VideoInfo::from_caps(&c).ok();
+                    clip_caps = c;
+                }
+                let wanted = picture.layout(k).unwrap_or(&clip_caps);
                 let mut changed: Option<gst::Caps> = None;
-                if let Some(lc) = shown_caps.filter(|lc| !same_layout(&out_caps, lc)) {
-                    let mut next = lc;
+                if !same_layout(&out_caps, wanted) {
+                    let mut next = wanted.clone();
                     next.make_mut()
                         .set("framerate", gst::Fraction::new(on as i32, od as i32));
                     info!(
                         "Replay {}: output changes layout, {} -> {}",
                         self.block_id, out_caps, next
                     );
-                    video_info = gst_video::VideoInfo::from_caps(&next).ok();
                     out_caps = next.clone();
                     changed = Some(next);
                 }
+                // The transition or fade of this output frame, if any.
+                let b = picture.apply(self, k, &b, &clip_caps, &out_caps)?;
                 let out = out_buffer(&b, rt, duration, ft, &grid, &tai_caps);
                 // Blocks while downstream is full: the backpressure that
                 // paces the export. The new caps travel with the first
@@ -2878,6 +2920,7 @@ mod tests {
             },
             audio_tracks: None,
             source: source.map(str::to_string),
+            video: Default::default(),
             transition: None,
             fade_in_ms: 0,
             fade_out_ms: 0,

@@ -19,7 +19,11 @@ use strom_types::stinger::{StingerLayout, StingerVariant};
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn gpu_stingers_land_frame_accurately() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
+    // Still runs on the Linux CI job, and on the Windows job where it has GL.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "clip analysis did not finish within 30 s on the macOS runner, #1779",
+    ) {
         return;
     }
     if !common::gl_available(GL_ELEMENTS) || !common::plugins_available(CODEC_ELEMENTS) {
@@ -175,9 +179,6 @@ async fn gpu_stingers_land_frame_accurately() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn cpu_stingers_play_classic() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -225,7 +226,7 @@ async fn cpu_stingers_play_classic() {
     for (_, f) in &frames {
         assert_ne!(colour(px(f, W - 3, 3)), Colour::Other, "matte half on air");
     }
-    assert_eq!(report.frames_arrived, r.clip_frames(1).await, "{report:?}");
+    assert_frames_arrived(&report, r.clip_frames(1).await);
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
@@ -317,9 +318,6 @@ async fn fade_to_black_waits_for_a_stinger() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_plays_with_no_park_probe_on_its_path() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -342,7 +340,7 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
     r.take(0).await.expect("take");
     let report = r.wait_for_report(0).await;
     let n = r.clip_frames(0).await;
-    assert_eq!(report.frames_arrived, n, "{report:?}");
+    assert_frames_arrived(&report, n);
     r.wait_until_parked().await;
     // The take plays the clip's frames, then the next clip is cued: at most
     // a frame parked for each cue, none for the frames that played.
@@ -363,9 +361,6 @@ async fn a_take_plays_with_no_park_probe_on_its_path() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_that_delivers_no_frame_is_loaded_again() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -387,7 +382,7 @@ async fn a_clip_that_delivers_no_frame_is_loaded_again() {
         .expect("a take of the clip loaded again");
     let report = r.wait_for_report(0).await;
     let n = r.clip_frames(0).await;
-    assert_eq!(report.frames_arrived, n, "{report:?}");
+    assert_frames_arrived(&report, n);
 
     r.state.stop_flow(&r.flow_id).await.unwrap();
 }
@@ -398,9 +393,6 @@ async fn a_clip_that_delivers_no_frame_is_loaded_again() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn stopping_mid_take_releases_the_pipeline() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -433,8 +425,62 @@ async fn stopping_mid_take_releases_the_pipeline() {
     assert!(!r.stinger_state_now().await.running);
     r.take(0).await.expect("take after restart");
     let report = r.wait_for_report(0).await;
-    assert_eq!(report.frames_arrived, r.clip_frames(0).await, "{report:?}");
+    assert_frames_arrived(&report, r.clip_frames(0).await);
     r.stop().await;
+}
+
+/// A take whose request is dropped while it cues its clip (the client went
+/// away) still finishes and frees the mixer: it completes, and the next take
+/// runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(gl)]
+#[serial_test::serial(stinger)]
+async fn a_dropped_take_request_still_frees_the_mixer() {
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the stinger suite fails on the macOS runner, #1779",
+    ) {
+        return;
+    }
+    if !common::plugins_available(CODEC_ELEMENTS) {
+        return;
+    }
+    let r = start("dropped", "cpu").await;
+    let mut events = r.state.events().subscribe();
+    // Clip 1 is not the parked one, so its take cues it first.
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(1),
+        r.state.stinger_take(&r.flow_id, &r.mixer(), Some(1), None),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "the take must still be cueing its clip at 1 ms"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match tokio::time::timeout_at(deadline.into(), events.recv()).await {
+            Ok(Ok(strom_types::StromEvent::StingerCompleted { .. })) => break,
+            Ok(Ok(strom_types::StromEvent::StingerFailed { reason, .. })) => {
+                panic!("take failed: {reason}")
+            }
+            Ok(_) => continue,
+            Err(_) => panic!("the dropped take never finished"),
+        }
+    }
+    assert!(
+        !r.state
+            .stinger_state(&r.flow_id, &r.mixer())
+            .await
+            .unwrap()
+            .running
+    );
+    r.state
+        .stinger_take(&r.flow_id, &r.mixer(), Some(0), None)
+        .await
+        .expect("the next take runs");
+    r.wait_for_report(0).await;
+    r.state.stop_flow(&r.flow_id).await.unwrap();
 }
 
 /// A take whose flow restarts while it cues and analyses its clip gives up
@@ -444,9 +490,6 @@ async fn stopping_mid_take_releases_the_pipeline() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_outlived_by_a_restart_leaves_the_new_run_alone() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -591,7 +634,7 @@ async fn a_late_cut_frame_is_reported() {
 async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     if common::skip_known_ci_failure(
         &["macos", "windows"],
-        "the old source's first frames miss on the macOS and Windows runners",
+        "the old source's first frames miss on the macOS and Windows runners, #1780",
     ) {
         return;
     }
@@ -744,7 +787,12 @@ async fn a_clip_that_will_not_play_still_changes_the_program() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_clip_with_early_audio_lands_its_first_video_frame_on_the_take() {
-    if common::skip_known_ci_failure(&["macos"], "the stinger suite fails on the macOS runner") {
+    // Still runs on the Linux and Windows CI jobs.
+    if common::skip_known_ci_failure(
+        &["macos"],
+        "the take loses frames on the macOS runner (22 of 30 arrived, worst margin -71 ms) \
+         and warns that the program changed with no graphic over it, #1779",
+    ) {
         return;
     }
     if !common::plugins_available(CODEC_ELEMENTS)
