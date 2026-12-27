@@ -431,9 +431,10 @@ async fn stopping_mid_take_releases_the_pipeline() {
     r.stop().await;
 }
 
-/// A take whose request is dropped while it cues its clip (the client went
-/// away) still finishes and frees the mixer: it completes, and the next take
-/// runs.
+/// A take whose request is dropped while it holds the mixer (the client went
+/// away) still finishes and frees it: it completes, and the next take runs.
+/// The request is dropped with the take held after its cue, just before it
+/// programs the mixer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
@@ -450,15 +451,26 @@ async fn a_dropped_take_request_still_frees_the_mixer() {
     let r = start("dropped", "cpu").await;
     let mut events = r.state.events().subscribe();
     // Clip 1 is not the parked one, so its take cues it first.
-    let dropped = tokio::time::timeout(
-        std::time::Duration::from_millis(1),
-        r.state.stinger_take(&r.flow_id, &r.mixer(), Some(1), None),
-    )
-    .await;
+    strom::state::hold_takes_for_tests(r.flow_id, true);
+    let request = {
+        let (state, flow, mixer) = (r.state.clone(), r.flow_id, r.mixer());
+        tokio::spawn(async move { state.stinger_take(&flow, &mixer, Some(1), None).await })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while strom::state::takes_held_for_tests(r.flow_id) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the take never got there"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    request.abort();
+    let ended = bounded("the dropped request", request).await;
     assert!(
-        dropped.is_err(),
-        "the take must still be cueing its clip at 1 ms"
+        ended.is_err_and(|e| e.is_cancelled()),
+        "the request must be dropped while its take is held"
     );
+    strom::state::hold_takes_for_tests(r.flow_id, false);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         match tokio::time::timeout_at(deadline.into(), events.recv()).await {
@@ -634,12 +646,6 @@ async fn a_late_cut_frame_is_reported() {
 #[serial_test::serial(gl)]
 #[serial_test::serial(stinger)]
 async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
-    if common::skip_known_ci_failure(
-        &["macos", "windows"],
-        "the old source's first frames miss on the macOS and Windows runners, #1780",
-    ) {
-        return;
-    }
     if !common::plugins_available(CODEC_ELEMENTS) {
         return;
     }
@@ -690,7 +696,17 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
     // Past where the clip and its cut would have aired: the old source alone,
     // out of black, with no graphic and no cut.
     let frames = r.collect(1800).await;
+    // For the failure messages: a slow runner (few frames, a short span) must
+    // be told from an old source that is off air.
+    let read = format!(
+        "{} frames read, pts {:?} to {:?}, the failed take returned at mixer position \
+         {rolled_back_at}",
+        frames.len(),
+        frames.first().map(|(t, _)| *t),
+        frames.last().map(|(t, _)| *t),
+    );
     let mut checked = 0;
+    let mut off_air = Vec::new();
     for (t, f) in &frames {
         let right = px(f, 3 * W / 4, H / 2);
         let left = px(f, W / 4, H / 2);
@@ -706,24 +722,22 @@ async fn a_take_that_fails_to_program_leaves_the_old_source_on_air() {
             continue;
         }
         checked += 1;
-        assert_eq!(
-            colour(right),
-            Colour::Red,
-            "frame at {t}: the old source must stay on air; right {right:?}, left {left:?}, \
-             the failed take returned at mixer position {rolled_back_at}"
-        );
-        assert_eq!(
-            colour(left),
-            Colour::Red,
-            "frame at {t}: no graphic after a failed take; right {right:?}, left {left:?}, \
-             the failed take returned at mixer position {rolled_back_at}"
-        );
+        if colour(right) != Colour::Red || colour(left) != Colour::Red {
+            off_air.push((*t, colour(right), right, colour(left), left));
+        }
     }
+    // Every such frame is listed: one at the start and a run to the end are
+    // different faults.
+    assert!(
+        off_air.is_empty(),
+        "the old source must stay on air, with no graphic, after a failed take: {} of \
+         {checked} frames after the rollback are not red on both halves; {read}; (pts, right \
+         colour, right RGBA, left colour, left RGBA): {off_air:?}",
+        off_air.len()
+    );
     assert!(
         checked >= 30,
-        "only {checked} of {} frames came after the rollback (mixer position \
-         {rolled_back_at})",
-        frames.len()
+        "only {checked} frames came after the rollback, at least 30 are needed; {read}"
     );
     let mut ftb_ended = false;
     while let Ok(event) = events.try_recv() {
