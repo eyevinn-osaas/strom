@@ -5,6 +5,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 ## [Unreleased]
 
 ### Added
+- MPEG-TS/SRT Input: an `encoded_audio_outputs` property, off by default, that with `decode` on adds an output `audio_enc_out_k` beside each `audio_out_k`, carrying the same audio stream as it arrived, so a consumer that takes encoded sound need not encode it again. With it off, nothing changes. Additive: one block property and its pads; no REST, schema or event change (#1877)
 - `STROM_GL_TO_VA=on` hands GL video (a GPU Vision Mixer's output) to VA-API and Quick Sync encoders as DMABuf through `vapostproc`, with no copy through system memory. Off by default; needs GStreamer 1.24 or later. With it off, nothing changes (#1889)
 - Replay, offline export: with `layout_changes` on, a video transition between clips of different picture sizes blends instead of cutting. The output keeps the outgoing clip's size until the transition ends, with the incoming picture scaled into it and black borders (#1767)
 - Replay, real time: with `layout_changes` on, a video transition into a queued clip of another picture size blends instead of cutting, with the same size rules as the offline export (#1767)
@@ -28,6 +29,7 @@ All notable changes to the Strom GStreamer Flow Engine project.
 - WHIP Input: a guest whose audio stops while their video keeps arriving is now reported in block health as `whip_medium`, `audio` / `publisher_stopped`. The seat is not taken away.
 
 ### Fixed
+- Media Player: an import from an MPEG-TS file with its PCR on the video PID and missing video frames keeps its timeline; before, `tsdemux` moved timestamps early behind each hole. It does so in a playlist with `eos_at_end` on and `loop_playlist` off. **Behaviour change** for such a player: it refuses a seek to anywhere but a file's start (the seek route answers 400 "Seek failed"), and it may report no duration for an MPEG-TS file. Other players are unchanged. No REST, schema or event change (#1727)
 - Video Encoder: VA-API encoders that have `target-usage` now follow `quality_preset`, which they ignored before. **Behaviour change:** VA flows on the default preset (`ultrafast`), stored ones included, move from `target-usage` 4 to 7: faster, lower quality at the same bitrate. Set `quality_preset` to `medium` for the earlier value (#1903)
 - Video Encoder: the Intel Quick Sync encoders now get `max-bitrate` at 1.2 times `bitrate`, as NVENC does, so VBR peaks are capped. Before, it was unset and complex pictures could run far above the target (#1902)
 - Video Encoder: with `tune` at `zerolatency` (the default), the Intel Quick Sync encoders now run with `low-latency` on, so they no longer hold several frames. Any other `tune` turns it off. This lowers latency and GPU memory use, and also lowers the highest frame rate the encoder reaches at 4K (#1901)

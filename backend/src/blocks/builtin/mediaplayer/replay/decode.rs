@@ -26,9 +26,9 @@
 //! automatic choice in [`pick_decoder`] (diagnostics, A/B between decoders).
 //! It accepts any element, not only an H.264 decoder.
 
+use super::super::pcr::bridge_pcr_holes;
 use super::audio::TrackPieces;
 use super::grid::FrameGrid;
-use super::pcr::bridge_pcr_holes;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
 use crate::gst::SessionThreadConfig;
@@ -475,6 +475,11 @@ impl SegmentDecoder {
     pub fn with_threads(mut self, threads: PipelineThreads) -> Self {
         self.threads = threads;
         self
+    }
+
+    /// Whether a decoder pipeline is kept for the next segment.
+    pub fn is_open(&self) -> bool {
+        self.session.is_some()
     }
 
     /// Decode one segment held in memory. Fails on a pipeline error, or when

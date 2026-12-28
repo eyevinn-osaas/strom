@@ -72,6 +72,33 @@ workaround can go once we move past that version.
 - **Upstream:** not searched.
 - **Found in:** #1341.
 
+### A relink from an IDLE probe can lose the sticky event that was being pushed
+- **Seen on:** Strom's Linux CI (GStreamer 1.28.2). Not reproduced on 1.28.10 (Homebrew,
+  macOS CI), where the new peer gets the caps event
+  ([#1962](https://github.com/Eyevinn/strom/issues/1962)). Read in the 1.22.0 and 1.28.0
+  source; not measured on 1.22.
+- **Symptom:** a source pad is moved to a new peer from an `IDLE` probe while it pushes a
+  sticky event. The new peer never gets that event, though the source pad still holds it. In
+  WHEP Input the event was caps: the new `decodebin` got stream-start and 136 buffers but no
+  caps, typefind failed on the raw RTP with "Could not determine type of stream", and the
+  error ended the WHEP session.
+- **Repro:** not possible with `gst-launch-1.0`. The Strom test below adds the `IDLE` probe
+  from the old peer's caps event.
+- **Hint:** read in `gstpad.c`, the mechanism not traced in a debug log. When the pad is in
+  use, `gst_pad_add_probe` defers the `IDLE` callback to the thread that ends the push, and
+  `gst_pad_push_event_unchecked` calls it before it returns to `push_sticky`. The callback's
+  `gst_pad_link` marks every sticky event not received (`schedule_events`), then
+  `push_sticky` and `events_foreach` store `received = TRUE` for the push to the old peer.
+  `schedule_events` does not change `events_cookie`, so nothing notices.
+- **Tests:** `a_decoder_linked_during_the_caps_push_still_decodes` in
+  `whep/input/stream.rs`.
+- **Upstream:** fixed in 1.28.5 by commit `f5fd830c`, "pad: Implement sticky event resending
+  on linking" ([MR 11948](https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11948)):
+  a relink during the push makes the pad send its sticky events again to the new peer. Not on
+  the 1.26 branch. From reading the upstream commit, tags and branches, not measured; the
+  1.28.10 result above agrees with it.
+- **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
+
 ## Clocks
 
 ### `GstSystemClock` with `clock-type=tai` reads monotonic time on macOS
@@ -521,13 +548,26 @@ workaround can go once we move past that version.
   Strom's Linux CI. Counting decoded samples, sound came 20 to 60 ms later behind the gap
   than the file has it; by `tsdemux` timestamps the offset to the picture was unchanged. That
   the PCR on the video PID is the cause is inferred from this entry, not measured there.
+- **Also seen:** the same Linux CI, a source file read through `filesrc ! tsdemux`, PCR on the
+  video PID, 25 video frames (50 fps) missing in each of two places. The PES headers had no
+  repeated video PTS; `tsdemux` gave several frames one PTS behind each hole. The Media
+  Player, which reads the file with it, put pictures 20 ms early behind the first hole and
+  80 ms behind the second. The sound's timestamps moved with them while its samples did not,
+  so by sample count the sound at the player's outputs was 20 ms, then 80 ms, further behind
+  the picture. With the PCR on a PID of its own the same file imported in step
+  ([#1922](https://github.com/Eyevinn/strom/pull/1922), head `adb9304e`). The stored
+  segments of that run had repeated video PTS and were 80 ms short (head `1660bd1c`).
 - **Tests:** `an_offline_export_keeps_sound_and_picture_in_step_after_a_gap` in
   `replay/mod.rs`, `tams_import_gap_test.rs`.
 - **Upstream:** not searched, not reported.
 - **Found in:** [#1666](https://github.com/Eyevinn/strom/issues/1666),
-  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds: replay (`replay/pcr.rs`)
-  clears every PCR but the first in an object whose PCR has a step over 400 ms and is
-  otherwise continuous. Live Recorder and TAMS Output give the PCR a PID of its own
+  [#1727](https://github.com/Eyevinn/strom/issues/1727). Workarounds (both in
+  `mediaplayer/pcr.rs`): replay clears every PCR but the first in an object whose PCR has a
+  step over 400 ms and is otherwise continuous. A Media Player playlist that plays once
+  (`eos_at_end` without `loop_playlist`) clears every PCR but the first as `tsdemux` reads
+  its source, and keeps the one that starts a new time base; it cannot seek, and may report
+  no duration. Other playlists seek by those PCRs and keep them, so the fault remains
+  there. Live Recorder and TAMS Output give the PCR a PID of its own
   (`prog-map`), so missing video leaves no hole in the clock of the PID the PMT names.
 
 ### `mpegtsmux`: with a `PCR_n` PID in `prog-map`, the first PCR goes on PID 0
@@ -1267,6 +1307,37 @@ workaround can go once we move past that version.
   repeated on a beta build.
 
 ## Switching
+
+### `glcolorscale` in passthrough offers only the downstream size, and refuses new input caps
+- **Seen on:** GStreamer 1.28.2, `Check (Linux)`, surfaceless EGL (llvmpipe). Other versions not checked.
+- **Symptom:** `glcolorscale ! capsfilter` with a fixed size, its input already at that size. A CAPS
+  query at the sink pad returns that size only. Behind a `tee`, another branch's source then fails
+  to renegotiate to any other size: `not negotiated` from `gst_base_transform_reconfigure_unlocked`
+  (measured). By reading, new input caps of another size are also refused when the capsfilter has
+  already taken its new size (not run without the workaround).
+- **Repro:** the Strom test below. Not reduced to `gst-launch`.
+- **Hint:** read in the 1.28.2 source. `gst_gl_filter_transform_caps` returns the caps unchanged
+  while `gst_base_transform_is_passthrough`, and `glcolorscale` sets `passthrough_on_same_caps`.
+  `GstBaseTransform` updates passthrough only when it configures new caps, after
+  `find_transform` has used the old value.
+- **Tests:** `strip_switcher_size_change_test` (the control runs and the program-size run).
+- **Upstream:** not searched.
+- **Found in:** strom#1938. Workaround: `gl_bus` in the Strip Switcher answers the query and turns
+  passthrough off before new caps.
+
+### A CAPS query through a `capsfilter` whose caps change meanwhile can come back empty
+- **Seen on:** not measured by itself. GStreamer 1.28.2 source.
+- **Symptom:** (guess) an upstream `GstBaseTransform` that renegotiates while another thread sets
+  the capsfilter's `caps` posts `not negotiated`, although both the old and the new caps would do
+  through the scaler in front of the filter.
+- **Repro:** none.
+- **Hint:** `gst_base_transform_query_caps` asks its peer with a filter and then transforms the
+  answer. A capsfilter reads its `filter_caps` once for each of the two transforms, so a change in
+  between intersects the old size with the new one.
+- **Tests:** `strip_switcher_size_change_test` (the runs with changing inputs on the buses) failed
+  in CI without the workaround; that this race is why is not shown.
+- **Upstream:** not searched.
+- **Found in:** strom#1938. Workaround: queries from the inputs do not reach the capsfilter.
 
 ### `input-selector`: a cut deadlocks when an upstream event meets a push held under the reader lock
 - **Seen on:** GStreamer 1.28.9 (Homebrew, macOS, Apple M5). Linux not tried.

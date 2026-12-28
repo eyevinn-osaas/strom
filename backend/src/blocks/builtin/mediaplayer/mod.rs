@@ -18,8 +18,12 @@ mod backpressure;
 mod bridge;
 mod builder;
 mod definition;
+mod pcr;
 pub mod replay;
+mod source_clock;
 mod state;
+#[cfg(test)]
+mod switch_report;
 mod timing;
 
 #[doc(hidden)]
