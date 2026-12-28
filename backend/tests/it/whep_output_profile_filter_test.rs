@@ -26,7 +26,7 @@ use crate::common;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -228,13 +228,24 @@ impl OfferOutcome {
 
 /// How long `post_offer` waits for the sink's HTTP server to accept, and how
 /// long it waits for a reply after that.
-const CONNECT_WAIT: Duration = Duration::from_secs(10);
+///
+/// webrtcsink starts that server only when codec discovery is done, and for
+/// raw video discovery runs every encoder at the input's size
+/// (`docs/UPSTREAM_NOTES.md`). On the Windows runner the 1080p test took 6.6 s
+/// and 9.3 s in the two runs where it passed, and in eight runs nothing was
+/// listening after 10 s (#1789).
+const CONNECT_WAIT: Duration = if cfg!(target_os = "windows") {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(10)
+};
 const REPLY_WAIT: Duration = Duration::from_secs(10);
 
 /// POST `offer` to the block's internal WHEP endpoint. Retries the connect
 /// until the sink's HTTP server is listening, then says what happened.
 fn post_offer(port: u16, offer: &str) -> OfferOutcome {
-    let deadline = Instant::now() + CONNECT_WAIT;
+    let started = Instant::now();
+    let deadline = started + CONNECT_WAIT;
     let mut stream = loop {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => break s,
@@ -247,6 +258,15 @@ fn post_offer(port: u16, offer: &str) -> OfferOutcome {
             }
         }
     };
+    // Written past libtest's capture, so that a passing run shows how close
+    // it came to CONNECT_WAIT.
+    let _ = writeln!(
+        std::io::stderr(),
+        "WHEP endpoint on port {} accepted after {:.3?} (limit {:?})",
+        port,
+        started.elapsed(),
+        CONNECT_WAIT
+    );
     stream
         .set_read_timeout(Some(REPLY_WAIT))
         .expect("read timeout");
@@ -318,8 +338,106 @@ impl Viewer {
 }
 
 /// How long a viewer may take to get its first payloaded buffer. Returns as
-/// soon as one arrives, so only a failing run waits this long.
-const PAYLOAD_WAIT: Duration = Duration::from_secs(30);
+/// soon as one arrives, so only a failing run waits this long. It ends before
+/// the block's 30 s `CONNECT_TIMEOUT`, at which the unconnected-viewer reaper
+/// ends the session: no peer ever connects here. A failing run can then still
+/// read the session's payloader (#1890).
+const PAYLOAD_WAIT: Duration = Duration::from_secs(28);
+
+/// Buffers seen at one point in front of the viewer's payloader. Atomics only:
+/// the probe that fills it runs per buffer.
+struct BufferCount {
+    buffers: AtomicUsize,
+    keyframes: AtomicUsize,
+    discont: AtomicUsize,
+    /// When the first buffer passed, in ns since the helper's start;
+    /// `u64::MAX` until then.
+    first_ns: AtomicU64,
+}
+
+impl BufferCount {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buffers: AtomicUsize::new(0),
+            keyframes: AtomicUsize::new(0),
+            discont: AtomicUsize::new(0),
+            first_ns: AtomicU64::new(u64::MAX),
+        })
+    }
+
+    /// Count the buffers that pass `pad`.
+    fn watch(self: &Arc<Self>, pad: &gst::Pad, t0: Instant) {
+        let count = self.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() {
+                let flags = buffer.flags();
+                count.buffers.fetch_add(1, Ordering::Relaxed);
+                if !flags.contains(gst::BufferFlags::DELTA_UNIT) {
+                    count.keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+                if flags.contains(gst::BufferFlags::DISCONT) {
+                    count.discont.fetch_add(1, Ordering::Relaxed);
+                }
+                if count.first_ns.load(Ordering::Relaxed) == u64::MAX {
+                    let now = t0.elapsed().as_nanos() as u64;
+                    count.first_ns.store(now, Ordering::Relaxed);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    fn describe(&self) -> String {
+        let first = match self.first_ns.load(Ordering::Relaxed) {
+            u64::MAX => "never".to_string(),
+            ns => format!("+{:.3?}", Duration::from_nanos(ns)),
+        };
+        format!(
+            "{} buffers ({} keyframes, {} with DISCONT), first at {}",
+            self.buffers.load(Ordering::Relaxed),
+            self.keyframes.load(Ordering::Relaxed),
+            self.discont.load(Ordering::Relaxed),
+            first
+        )
+    }
+}
+
+/// The payloader's caps and its session pipeline's state, for a failing run.
+fn describe_payloader(payloader: Option<gst::Element>) -> String {
+    let Some(payloader) = payloader else {
+        return "no viewer payloader left to read (none created, or its session \
+                pipeline is gone)"
+            .to_string();
+    };
+    let caps = |pad: &str| {
+        payloader
+            .static_pad(pad)
+            .and_then(|pad| pad.current_caps())
+            .map(|caps| caps.to_string())
+    };
+    let pipeline = payloader
+        .parent()
+        .and_then(|parent| parent.downcast::<gst::Pipeline>().ok());
+    let state = match pipeline {
+        Some(pipeline) => {
+            let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+            format!(
+                "{} state {:?} pending {:?}",
+                pipeline.name(),
+                current,
+                pending
+            )
+        }
+        None => "none".to_string(),
+    };
+    format!(
+        "payloader {}: sink caps {:?}, src caps {:?}, session pipeline: {}",
+        payloader.name(),
+        caps("sink"),
+        caps("src"),
+        state
+    )
+}
 
 /// What reaches the WHEP Output block's video input.
 enum Input<'a> {
@@ -431,6 +549,16 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
 
     // Count what the viewer's payloader emits. A buffer out of the payloader
     // means the chain in front of it negotiated.
+    //
+    // For a run where none comes out, also count what goes in, on both sides
+    // of the block's keyframe gate (#1890). The gate is a probe on the
+    // payloader's sink pad, added by a handler connected before this one, so a
+    // probe added here to that pad sees only what the gate passed. The pad
+    // linked to it sees every buffer, the dropped ones too.
+    let t0 = Instant::now();
+    let before_gate = BufferCount::new();
+    let past_gate = BufferCount::new();
+    let before_gate_watched = Arc::new(AtomicBool::new(false));
     let payloaded = Arc::new(AtomicUsize::new(0));
     let payloaders = Arc::new(Mutex::new(Vec::<gst::glib::WeakRef<gst::Element>>::new()));
     let problems = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -438,11 +566,21 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     {
         let payloaded = payloaded.clone();
         let payloaders = payloaders.clone();
+        let before_gate = before_gate.clone();
+        let past_gate = past_gate.clone();
+        let before_gate_watched = before_gate_watched.clone();
         sink.connect("payloader-setup", false, move |values| {
             let consumer_id = values[1].get::<String>().unwrap_or_default();
             let payloader = values[3].get::<gst::Element>().expect("payloader");
             if consumer_id != "discovery" {
                 payloaders.lock().unwrap().push(payloader.downgrade());
+                if let Some(input) = payloader.static_pad("sink") {
+                    past_gate.watch(&input, t0);
+                    if let Some(upstream) = input.peer() {
+                        before_gate.watch(&upstream, t0);
+                        before_gate_watched.store(true, Ordering::SeqCst);
+                    }
+                }
                 let payloaded = payloaded.clone();
                 payloader
                     .static_pad("src")
@@ -463,7 +601,6 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     // teardown is told apart from one removed while the test still waits (#1500).
     let tearing_down = Arc::new(AtomicBool::new(false));
     let removed_early = Arc::new(AtomicBool::new(false));
-    let t0 = Instant::now();
     {
         let problems = problems.clone();
         let tearing_down = tearing_down.clone();
@@ -500,6 +637,26 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
         t0.elapsed(),
         outcome
     ));
+    // The wait below does not run for a failed offer, so read what the
+    // pipeline reported here: a failed codec discovery is an error on this
+    // bus, and the server then never starts.
+    let bus = pipeline.bus().expect("pipeline bus");
+    if offer_result.is_err() {
+        while let Some(msg) =
+            bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
+        {
+            problems.lock().unwrap().push(format!(
+                "bus message from {}: {:?}",
+                msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
+                msg.view()
+            ));
+        }
+        let (_, current, pending) = pipeline.state(gst::ClockTime::ZERO);
+        problems.lock().unwrap().push(format!(
+            "pipeline state after the failed offer: {:?} pending {:?}",
+            current, pending
+        ));
+    }
 
     // Wait for the state, not for a time: the first payloaded buffer. On a
     // healthy machine it comes within about half a second (a keyframe every 15
@@ -507,7 +664,6 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
     // wait (#1500). The deadline only bounds a session that never produces a
     // buffer, and the failure message names it. The wait also ends at once if
     // the session is removed, since no buffer can follow.
-    let bus = pipeline.bus().expect("pipeline bus");
     let started = Instant::now();
     let deadline = started + PAYLOAD_WAIT;
     // A refused or unanswered offer ends the wait too: no session exists.
@@ -542,6 +698,33 @@ fn viewer_payloaded(input: Input, offer: &str, width: i32, height: i32, fps: i32
             current,
             pending
         ));
+        let payloader = payloaders
+            .lock()
+            .unwrap()
+            .first()
+            .and_then(|payloader| payloader.upgrade());
+        // Read before `problems` is locked: the signal handlers lock it too.
+        let payloader_line = describe_payloader(payloader);
+        let mut problems = problems.lock().unwrap();
+        problems.push(format!(
+            "into the payloader, before the keyframe gate (watched: {}): {}",
+            before_gate_watched.load(Ordering::SeqCst),
+            before_gate.describe()
+        ));
+        problems.push(format!(
+            "into the payloader, past the keyframe gate: {}",
+            past_gate.describe()
+        ));
+        problems.push(payloader_line);
+        // webrtcsink's bus sync handler on the session pipeline drops every
+        // message, so its errors and warnings cannot be read from that bus.
+        problems.push(
+            "session bus not readable here; webrtcsink ends a session on an error \
+             (a removal while the test was still waiting). A removal about 30 s \
+             after the answer is the unconnected-viewer reaper's (CONNECT_TIMEOUT), \
+             not a cause"
+                .to_string(),
+        );
     }
 
     let payloader_caps = payloaders
@@ -617,12 +800,6 @@ fn level_3_1_offer_gets_720p60_video() {
 #[test]
 #[serial_test::serial(gl)]
 fn level_3_1_offer_gets_1080p_video_encoded_by_the_block() {
-    if common::skip_known_ci_failure(
-        &["windows"],
-        "the block's WHEP endpoint never starts listening on the Windows runner, #1789",
-    ) {
-        return;
-    }
     if !plugins_available() {
         return;
     }
