@@ -99,6 +99,19 @@ workaround can go once we move past that version.
   1.28.10 result above agrees with it.
 - **Found in:** [#1338](https://github.com/Eyevinn/strom/issues/1338).
 
+### An IDLE pad probe's callback can run twice at once
+- **Seen on:** Strom's Linux and macOS CI (1.28.x).
+- **Symptom:** a probe that unlinks and relinks its pad and returns `Remove` logs `WasLinked`
+  from its own link, with the two pads already linked to each other.
+- **Repro:** none; it is a race.
+- **Hint:** guess, `gstpad.c` not traced: `gst_pad_add_probe` calls the callback on the calling
+  thread when the pad is idle, and the streaming thread calls it too as a push ends, before
+  either call has returned `Remove`.
+- **Tests:** `a_second_run_of_the_relink_probe_does_nothing` runs the body twice in turn; it
+  does not reproduce the race.
+- **Upstream:** not searched.
+- **Found in:** #1990.
+
 ### `volume`: a newly attached control binding can step or leave volumes unwritten
 - **Seen on:** read in the GStreamer 1.28.0 sources. Strom saw the step on a beta build
   (#1993); its GStreamer version was not recorded here.
@@ -153,6 +166,15 @@ workaround can go once we move past that version.
 - **Tests:** none runs VA-API. `mpegtssrt_decoder_caps_test` checks, with a stand-in decoder, that Strom forwards the query.
 - **Upstream:** not searched.
 - **Found in:** #1888.
+
+### `vah264dec` stops its source when a `glupload` branch is attached to a `tee` carrying its DMABuf
+- **Seen on:** GStreamer 1.28.2, iHD 1.24.0, Mesa 26.2.4, Intel Arc Pro B60 VF, Linux (reporter's measurement, not repeated by us).
+- **Symptom:** a branch with `glupload` is linked to a running `tee` that carries `memory:DMABuf` from `vah264dec`. The decoder logs "DMABuf caps negotiated without the mandatory support of VideoMeta", and the source stops with `not-negotiated`. The same chain built before the start runs (reporter's `gst-launch-1.0` control).
+- **Repro:** none without attaching at run time. In Strom before the fix: MPEG-TS/SRT Input (`decode=true`) → Video Thumbnail → GPU Vision Mixer, then request the thumbnail.
+- **Hint:** a guess, not traced: the new allocation query through the `tee` is answered without `GstVideoMeta` while the attached branch has not negotiated yet. It may be how Strom attaches rather than an upstream bug.
+- **Tests:** `test_dmabuf_is_refused_before_anything_is_attached` in `thumbnail_tap.rs` checks the refusal, not the decoder.
+- **Upstream:** not searched, not reported.
+- **Found in:** [#1972](https://github.com/Eyevinn/strom/issues/1972); a way to take DMABuf is [#2036](https://github.com/Eyevinn/strom/issues/2036).
 
 ### Replay transitions on CUDA frames fail with "Failed to convert video buffer" (NVIDIA L4)
 - **Seen on:** GStreamer 1.28.2, Linux, NVIDIA L4.
@@ -1195,9 +1217,9 @@ workaround can go once we move past that version.
   Also measured: audio buffers 1 and 2 carry no clipping meta on either platform; the video buffers logged in the mp4 and mkv cases carry none; on macOS, audio buffer 0 into `matroskamux` carries the same two numbers, and that case passed.
 - **Repro:** untested. Sketch: `audiotestsrc is-live=true ! audioconvert ! audioresample ! avenc_aac ! aacparse ! isofmp4mux` with a video pad, on macOS.
 - **Hint:** guess, from reading `add_elst_info`. The function takes the buffer's `AudioClippingMeta` and, when the meta has an `end` value, computes `duration = buffer.end_pts - end` on `ClockTime`, which panics when `end` is larger than `end_pts`. For a clip in samples that is a duration to remove, not a position, so it looks like a mix-up of a trim length and a timestamp; it would underflow on any buffer whose end PTS is smaller than the clip, such as the first ones of a live stream. The measured `end` on macOS is far larger than any trim of one AAC frame, so the meta itself may be wrong too. A further guess: written as little-endian bytes, the two numbers are `DE 02 00 4C 61 76 63 36`, which looks like the start of an FFmpeg AAC fill element carrying "Lavc6", so the meta may hold payload bytes rather than a real trim. Which element attaches the meta is not established. Why only macOS is not known. No Strom-side input fix is known.
-- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the two Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
+- **Tests:** `backend/tests/it/recorder_codec_change_test.rs`, the three Live Recorder cases (skipped on macOS CI); the same family as the macOS skips in `live_recorder_test.rs`. `backend/tests/it/vision_mixer_bframe_join_srt_test.rs`, all four cases (skipped on macOS CI; job 157210314302 shows the same panic and no file recorded). `live_recorder_test::file_start_time::mp4_first_file_starts_at_the_earliest_track` is not skipped, and failed on macOS with this panic in job 160364382907.
 - **Upstream:** not searched, not reported.
-- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the two Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
+- **Found in:** strom#1571, strom#1636. Workaround: none in the code; the cases described under **Tests** as skipped on macOS run on Linux. `mp4_first_file_starts_at_the_earliest_track` and, where they run, the three Live Recorder cases of `recorder_codec_change_test` log the muxer's input (lines starting `#1571`).
 
 ### `isofmp4mux` (gst-plugin-isobmff): releasing a request pad mid-stream stops all output
 - **Seen on:** `Eyevinn/gst-plugin-isobmff` tag `v0.15.4-strom1` (commit 67c5539, the workspace pin); one beta run of the Live Recorder, GStreamer version not read.
@@ -1330,6 +1352,20 @@ workaround can go once we move past that version.
   branch (`backend/src/blocks/builtin/branch_guard.rs`), and a flow stop locks such a sink and sets it
   to `NULL` by itself (`set_pipeline_null` in `backend/src/gst/pipeline/lifecycle.rs`). Not yet
   repeated on a beta build.
+
+### `valve` renegotiates everything upstream on each change of `drop`
+- **Seen on:** read in the 1.28 sources; the step below in Strom's Linux CI.
+- **Symptom:** in a live audio mixer, opening a closed `valve` for the second time sometimes
+  gave a step from silence to near full level on the bus (measured: 0.29 and 0.46 of a 0.5
+  tone). That the event below is the cause of the step is a guess.
+- **Repro:** not tried with `gst-launch-1.0`.
+- **Hint:** `gst_valve_set_property` in `gstvalve.c` pushes `gst_event_new_reconfigure` out of
+  the sink pad whenever `drop` changes, also with `drop-mode=forward-sticky-events`. `tee` and
+  transform elements pass it on; they and the source then renegotiate on the next buffer, and a
+  serialized ALLOCATION query waits behind the data in each `queue` (`gstqueue.c`).
+- **Tests:** `audio_mixer_idle_send_test`, which checks that the event does not go upstream.
+- **Upstream:** not searched.
+- **Found in:** #1977.
 
 ## Switching
 
