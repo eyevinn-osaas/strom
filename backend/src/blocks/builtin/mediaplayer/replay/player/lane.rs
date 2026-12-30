@@ -156,7 +156,7 @@ impl ReplayPlayer {
     /// the queue plays that clip (`item`), with whatever it has decoded by
     /// then; until then the current lane is shown.
     pub(super) fn settle_switch(&self, want: Option<i64>, item: u64) -> Settle {
-        let Some(p) = lock(&self.lanes).pending.clone() else {
+        let Some(p) = self.lanes().1 else {
             return Settle::None;
         };
         if p.item != 0 {
@@ -182,7 +182,7 @@ impl ReplayPlayer {
     /// of the old lane's pictures handed to the release thread.
     fn commit(&self, p: &Arc<Lane>) -> usize {
         let old = {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return 0;
             }
@@ -216,7 +216,7 @@ impl ReplayPlayer {
             self.stats.set_pending_source(None);
         }
         // Taken, so that it is freed outside every lock.
-        let store = std::mem::take(&mut *lock(&old.decoded));
+        let store = std::mem::take(&mut *lock_waits::lock(Waited::Decoded, &old.decoded));
         // An export is not in real time: it frees them here.
         if !self.clips.is_empty() || store.frames.is_empty() {
             return 0;
@@ -233,7 +233,7 @@ impl ReplayPlayer {
     /// Give up the switch to lane `p`: the old source stays.
     fn abandon(&self, p: &Arc<Lane>, error: String) {
         {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return;
             }
@@ -360,7 +360,11 @@ impl ReplayPlayer {
                 lane.halt();
                 return Err(None);
             }
-            match switch_ready(&lane, Some(aim)) {
+            let ready = match switch_ready(&lane, Some(aim)) {
+                Ok(false) => short_ready(&lane, aim, self.decode_ahead_ns),
+                other => other,
+            };
+            match ready {
                 Ok(true) => {
                     self.commit(&lane);
                     return Ok(());
@@ -428,7 +432,7 @@ impl ReplayPlayer {
     /// Drop the pending lane `p` without showing it.
     fn drop_pending(&self, p: &Arc<Lane>, why: &str) {
         {
-            let mut lanes = lock(&self.lanes);
+            let mut lanes = lock_waits::lock(Waited::Lanes, &self.lanes);
             if !lanes.pending.as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
                 return;
             }
@@ -523,6 +527,27 @@ fn switch_ready(p: &Lane, want: Option<i64>) -> Result<bool, String> {
         .hold()
         .filter(|h| h.holds(t))
         .is_some_and(|h| held_in(&decoded, &h.seg).is_some()))
+}
+
+/// Offline only, when [`switch_ready`] says no: whether lane `p` has decoded
+/// what covers `want`, got fewer frames than the timerange holds, and has the
+/// picture the offline tick shows instead (see [`held_in_short`], as
+/// `wait_frame` uses it on a clip's first tick). An error when every segment
+/// listed is decoded and there is no picture to show.
+fn short_ready(p: &Lane, want: i64, ahead_ns: i64) -> Result<bool, String> {
+    let stats = p.stats();
+    let Some(grid) = stats.grid() else {
+        return Ok(false);
+    };
+    let t = want.saturating_sub(stats.offset_ns());
+    let listed = p.store().segments_in(t, t.saturating_add(ahead_ns));
+    let floor = t.saturating_sub(grid.frame_ns().ceil() as i64);
+    let decoded = lock(&p.decoded);
+    match held_in_short(&decoded, &listed, t, floor, None) {
+        Some(ShortPick::Show(..)) => Ok(true),
+        Some(ShortPick::NoPicture(segment)) => Err(no_picture_to_show(segment, t)),
+        None => Ok(false),
+    }
 }
 
 impl SourceControl for ReplayPlayer {

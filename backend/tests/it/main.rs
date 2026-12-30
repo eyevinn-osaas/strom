@@ -32,7 +32,9 @@ pub mod aes67_buffersplit_queue_test;
 pub mod api_not_found_test;
 pub mod audio_mixer_idle_send_test;
 pub mod audio_mixer_output_containment_test;
+pub mod audio_mixer_ramp_diag;
 pub mod audio_mixer_returns_test;
+pub mod audio_mixer_send_close_step_test;
 pub mod audioenc_delay_test;
 pub mod audioprocessor_test;
 pub mod bare_link_pads_test;
@@ -190,3 +192,5 @@ pub mod whip_slot_decoder_reuse_test;
 pub mod whip_slot_native_video_test;
 pub mod whip_video_damage_test;
 pub mod whip_whep_ice_transport_policy_test;
+#[cfg(target_os = "linux")]
+pub mod xvfb_start_test;

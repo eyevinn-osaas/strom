@@ -35,6 +35,7 @@ use crate::gst::SessionThreadConfig;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -529,6 +530,14 @@ pub struct SegmentDecoder {
     flow_anchor: Option<gst::glib::WeakRef<gst::Element>>,
     threads: PipelineThreads,
     session: Option<DecoderSession>,
+    /// Where the open session's pool is counted (#1939).
+    pool: WorkerPool,
+}
+
+impl Drop for SegmentDecoder {
+    fn drop(&mut self) {
+        self.pool.close();
+    }
 }
 
 impl SegmentDecoder {
@@ -550,12 +559,19 @@ impl SegmentDecoder {
             flow_anchor: flow_anchor.map(|e| e.downgrade()),
             threads: PipelineThreads::Outside,
             session: None,
+            pool: WorkerPool::default(),
         }
     }
 
     /// Run its pipelines' streaming threads as `threads`.
     pub fn with_threads(mut self, threads: PipelineThreads) -> Self {
         self.threads = threads;
+        self
+    }
+
+    /// Count its decoder's pool in `pool`.
+    pub fn with_pool_count(mut self, pool: WorkerPool) -> Self {
+        self.pool = pool;
         self
     }
 
@@ -571,6 +587,35 @@ impl SegmentDecoder {
         bytes: Arc<Vec<u8>>,
         container: Option<&str>,
         timeout: Duration,
+    ) -> Result<Decoded, DecodeError> {
+        self.decode_segment(bytes, container, timeout, None, &mut None)
+    }
+
+    /// [`SegmentDecoder::decode`] that also gives the segment's AAC frames,
+    /// demuxed in the same pass as the video (see [`demux_av`], and there
+    /// for `ids`). No audio comes back when that pass did not make it: the
+    /// caller then demuxes the audio by itself, so audio that cannot be
+    /// demuxed never costs a picture.
+    pub fn decode_with_audio(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        timeout: Duration,
+        ids: Option<Arc<TrackIds>>,
+    ) -> (Result<Decoded, DecodeError>, Option<DemuxedAudio>) {
+        let mut audio = None;
+        let decoded = self.decode_segment(bytes, container, timeout, Some(ids), &mut audio);
+        (decoded, audio)
+    }
+
+    /// `want_audio` (the audio's track ids) asks for the audio in `audio`.
+    fn decode_segment(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        container: Option<&str>,
+        timeout: Duration,
+        want_audio: Option<Option<Arc<TrackIds>>>,
+        audio: &mut Option<DemuxedAudio>,
     ) -> Result<Decoded, DecodeError> {
         // decodebin has no sink pad to feed: one pipeline per segment.
         if self.decoder == "decodebin" {
@@ -591,6 +636,9 @@ impl SegmentDecoder {
                 anchor.as_ref(),
                 &self.threads,
             )?);
+            if let Some(s) = &self.session {
+                self.pool.open(&s.pool);
+            }
             let took = started.elapsed();
             if took >= SLOW_DECODER_STEP {
                 info!(
@@ -610,7 +658,25 @@ impl SegmentDecoder {
         }
         let session = self.session.as_mut().expect("made above");
         let started = Instant::now();
-        let units = demux_bytes(bytes, container, &session.sink_caps, timeout, &self.threads)?;
+        let both = want_audio.and_then(|ids| {
+            demux_av(
+                Arc::clone(&bytes),
+                container,
+                &session.sink_caps,
+                timeout,
+                &self.threads,
+                ids,
+            )
+            .map_err(|e| debug!("Replay: video and audio not demuxed in one pass: {}", e))
+            .ok()
+        });
+        let units = match both {
+            Some((units, demuxed)) => {
+                *audio = Some(demuxed);
+                units
+            }
+            None => demux_bytes(bytes, container, &session.sink_caps, timeout, &self.threads)?,
+        };
         let demux_ms = started.elapsed().as_millis();
         // A slow demux must not leave the decoder no time and get a healthy
         // session given up as wedged: it gets at least a share of its own.
@@ -623,6 +689,7 @@ impl SegmentDecoder {
             // Torn down on a thread of its own: a wedged decoder can block
             // its teardown too, and the worker must not wait for it.
             if let Some(s) = self.session.take() {
+                self.pool.close();
                 retire(s);
             }
         }
@@ -697,9 +764,92 @@ fn must_copy(b: &gst::BufferRef, caps: Option<&gst::CapsRef>) -> bool {
     }
 }
 
+/// The buffers of one decoder's pool that the frame store got uncopied
+/// (#1939). The pool keeps them after the store lets them go, until the
+/// decoder closes. Addresses only: a reference would itself keep memory alive.
+#[derive(Default)]
+struct PoolBuffers {
+    /// The pool counted, to see it change.
+    pool: Option<gst::glib::WeakRef<gst::BufferPool>>,
+    buffers: HashSet<usize>,
+    bytes: u64,
+}
+
+impl PoolBuffers {
+    /// Count `b` once, however often its pool hands it out. A buffer of no
+    /// pool is not counted; one of another pool starts the count again.
+    fn note(&mut self, b: &gst::BufferRef) {
+        let Some(pool) = pool_of(b) else {
+            return;
+        };
+        let known = self.pool.as_ref().and_then(|w| w.upgrade());
+        if known.as_ref() != Some(&pool) {
+            *self = Self {
+                pool: Some(pool.downgrade()),
+                ..Self::default()
+            };
+        }
+        if self.buffers.insert(b.as_ptr() as usize) {
+            self.bytes += b.size() as u64;
+        }
+    }
+}
+
+/// One session's count, shared with its appsink callback.
+type PoolTally = Arc<Mutex<PoolBuffers>>;
+
+/// The count of the session a decode worker has open. Each session has a
+/// tally of its own: a late sample of a retired one is not counted.
+#[derive(Clone, Default)]
+pub struct WorkerPool(Arc<Mutex<PoolTally>>);
+
+impl WorkerPool {
+    fn open(&self, tally: &PoolTally) {
+        *lock(&self.0) = Arc::clone(tally);
+    }
+
+    fn close(&self) {
+        *lock(&self.0) = PoolTally::default();
+    }
+
+    /// Buffers and bytes of the open decoder's pool.
+    pub fn figures(&self) -> (usize, u64) {
+        let tally = Arc::clone(&lock(&self.0));
+        let counted = lock(&tally);
+        (counted.buffers.len(), counted.bytes)
+    }
+}
+
+/// The buffer to keep of an appsink's `b`: a copy when `own_pooled` and
+/// [`must_copy`] says so, else `b` itself, counted in `tally`.
+fn keep(
+    b: gst::Buffer,
+    caps: Option<&gst::CapsRef>,
+    own_pooled: bool,
+    tally: Option<&PoolTally>,
+) -> Result<gst::Buffer, gst::glib::BoolError> {
+    if own_pooled && must_copy(&b, caps) {
+        return b.copy_deep();
+    }
+    if let Some(tally) = tally {
+        lock(tally).note(&b);
+    }
+    Ok(b)
+}
+
 /// Appsink callbacks that collect samples (copying pooled buffers when
 /// `own_pooled` and [`must_copy`] says so) and note the end of stream.
 fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
+    collect_counted(sink, out, own_pooled, None);
+}
+
+/// [`collect_into`] that counts in `tally` the pooled buffers kept uncopied.
+fn collect_counted(
+    sink: &gst_app::AppSink,
+    out: &SharedOut,
+    own_pooled: bool,
+    tally: Option<PoolTally>,
+) {
     let on_sample = Arc::clone(out);
     let on_eos = Arc::clone(out);
     sink.set_callbacks(
@@ -711,11 +861,8 @@ fn collect_into(sink: &gst_app::AppSink, out: &SharedOut, own_pooled: bool) {
                     o.caps = sample.caps_owned();
                 }
                 if let Some(b) = sample.buffer_owned() {
-                    let b = if own_pooled && must_copy(&b, sample.caps()) {
-                        b.copy_deep().map_err(|_| gst::FlowError::Error)?
-                    } else {
-                        b
-                    };
+                    let b = keep(b, sample.caps(), own_pooled, tally.as_ref())
+                        .map_err(|_| gst::FlowError::Error)?;
                     let pts = b.pts().map(|p| p.nseconds());
                     o.frames.push((pts.unwrap_or(u64::MAX), b));
                 }
@@ -1023,6 +1170,8 @@ pub struct DecoderSession {
     feed: gst::Pad,
     errors: ErrorSlot,
     out: SharedOut,
+    /// What the frame store got of the decoder's pool.
+    pool: PoolTally,
     /// What the decoder's sink pad takes: the demux stage's output caps.
     pub sink_caps: gst::Caps,
     /// Caps last sent to the decoder.
@@ -1103,7 +1252,8 @@ impl DecoderSession {
         pipeline.add_many(&chain).map_err(|e| e.to_string())?;
         gst::Element::link_many(&chain).map_err(|e| e.to_string())?;
         let out: SharedOut = Arc::default();
-        collect_into(&sink, &out, true);
+        let pool = PoolTally::default();
+        collect_counted(&sink, &out, true, Some(Arc::clone(&pool)));
         let dec_sink = dec.static_pad("sink").ok_or("decoder has no sink pad")?;
         let sink_caps = dec_sink.query_caps(None);
         if sink_caps.is_empty() {
@@ -1123,6 +1273,7 @@ impl DecoderSession {
             feed,
             errors,
             out,
+            pool,
             sink_caps,
             caps: None,
             used: false,
@@ -1356,18 +1507,20 @@ pub fn origin_pts<T>(frames: &[(u64, T)], first_pts: Option<u64>) -> Option<u64>
 // ---------------------------------------------------------------------------
 // Audio
 //
-// The camera's own AAC, from the same segment bytes as the video. Two short
-// pipelines, apart from the video's so that audio that cannot be decoded
-// never costs a picture:
-// - demux: `appsrc ! demux ! aacparse ! appsink`, the object's AAC frames as
-//   ADTS with their PTS;
+// The camera's own AAC, from the same segment bytes as the video:
+// - demux: `aacparse ! appsink` branches on the demuxer, the object's AAC
+//   frames as ADTS with their PTS. In the video's demux pipeline where
+//   possible ([`demux_av`]), in one of its own when that pass fails
+//   ([`demux_audio`]), so that audio that cannot be demuxed never costs a
+//   picture;
 // - decode: `appsrc ! avdec_aac ! audioconvert ! audioresample ! appsink`, to
 //   interleaved F32, 48 kHz, stereo. A decoder that starts on a segment has
 //   no previous frame to overlap with, so its first output is a ramp (the
 //   MDCT overlap is missing) and the previous segment's last output is a
 //   frame short. The decode therefore starts [`AUDIO_PREROLL`] frames before
-//   the segment, taken from the end of the segment before it when its bytes
-//   are at hand, and drops what the preroll decodes to.
+//   the segment, taken from the end of the segment before it (the frames
+//   kept from its demux, see [`preroll_tail`], or else its bytes when they
+//   are at hand), and drops what the preroll decodes to.
 
 /// AAC frames decoded before a segment's own and thrown away, to give the
 /// decoder the overlap its first frame needs.
@@ -1498,6 +1651,25 @@ fn link_extra_audio(
     Ok(())
 }
 
+/// The last [`AUDIO_PREROLL`] frames of each track: the preroll of the
+/// segment after the one `tracks` are of. Copies, so that keeping them keeps
+/// nothing else of the object alive.
+pub fn preroll_tail(tracks: &[Vec<CodedFrame>]) -> Vec<Vec<CodedFrame>> {
+    tracks
+        .iter()
+        .map(|frames| {
+            frames[frames.len().saturating_sub(AUDIO_PREROLL)..]
+                .iter()
+                .map(|f| CodedFrame {
+                    pts: f.pts,
+                    duration: f.duration,
+                    buffer: f.buffer.copy_deep().unwrap_or_else(|_| f.buffer.clone()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The AAC frames of an object, a list per audio track; no tracks if it has
 /// no AAC audio.
 ///
@@ -1519,19 +1691,57 @@ pub fn demux_audio(
     threads: &PipelineThreads,
     ids: Option<Arc<TrackIds>>,
 ) -> Result<DemuxedAudio, DecodeError> {
+    demux_object(bytes, container, None, timeout, threads, ids).map(|(_, audio)| audio)
+}
+
+/// [`demux_bytes`] and [`demux_audio`] in one pipeline. Fails when the
+/// video does, and also on an error from an audio branch.
+pub fn demux_av(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    sink_caps: &gst::Caps,
+    timeout: Duration,
+    threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
+) -> Result<(Demuxed, DemuxedAudio), DecodeError> {
+    #[cfg(test)]
+    if let PipelineThreads::Block { block_id, .. } = threads {
+        started::note_object(block_id, bytes.len());
+    }
+    let (video, audio) = demux_object(bytes, container, Some(sink_caps), timeout, threads, ids)?;
+    Ok((video.ok_or("no access units demuxed")?, audio))
+}
+
+/// The audio tracks of an object ([`demux_audio`]) and, with `video_caps`,
+/// its video access units in those caps (`Some` then).
+fn demux_object(
+    bytes: Arc<Vec<u8>>,
+    container: Option<&str>,
+    video_caps: Option<&gst::Caps>,
+    timeout: Duration,
+    threads: &PipelineThreads,
+    ids: Option<Arc<TrackIds>>,
+) -> Result<(Option<Demuxed>, DemuxedAudio), DecodeError> {
     let (demux, src_caps) = demux_for(container).map_err(DecodeError::Unsupported)?;
     let bytes = bridged(demux, bytes);
+    // `async=false` on every appsink: one thread feeds them all, and a sink
+    // that waits for its preroll would hold the others back.
+    let video_branch = if video_caps.is_some() {
+        " demux. ! h264parse name=parse ! appsink name=video sync=false async=false"
+    } else {
+        ""
+    };
     let desc = format!(
         "appsrc name=src format=bytes is-live=false caps=\"{}\" ! {} name=demux \
          demux. ! aacparse ! audio/mpeg,mpegversion=(int)4,stream-format=(string)adts ! \
-         appsink name=sink sync=false async=false",
-        src_caps, demux
+         appsink name=sink sync=false async=false{}",
+        src_caps, demux, video_branch
     );
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| e.to_string())?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
-    let result = (|| -> Result<DemuxedAudio, DecodeError> {
+    let result = (|| -> Result<(Option<Demuxed>, DemuxedAudio), DecodeError> {
         let sink = pipeline
             .by_name("sink")
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
@@ -1539,6 +1749,19 @@ pub fn demux_audio(
         let errors = ErrorSlot::install(&pipeline, None)?;
         let out: SharedOut = Arc::default();
         collect_into(&sink, &out, false);
+        let video_out = match video_caps {
+            Some(caps) => {
+                let sink = pipeline
+                    .by_name("video")
+                    .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+                    .ok_or("no appsink")?;
+                sink.set_caps(Some(caps));
+                let out: SharedOut = Arc::default();
+                collect_into(&sink, &out, false);
+                Some((out, probe_first_pts(&pipeline)))
+            }
+            None => None,
+        };
         // A stream with no audio never reaches the appsink's end of stream:
         // once the demuxer has exposed all its pads and none was audio, the
         // answer is "none".
@@ -1614,30 +1837,69 @@ pub fn demux_audio(
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
         let extras_done = || lock(&pads).extra.iter().all(|(_, o)| lock(&o.0).eos);
-        let got = {
-            let mut o = lock(&out.0);
-            loop {
-                if o.eos && extras_done() {
+        let video_linked = || {
+            pipeline
+                .by_name("parse")
+                .and_then(|p| p.static_pad("sink"))
+                .is_some_and(|p| p.is_linked())
+        };
+        // Woken by the end of the video when there is one, else of the audio.
+        let waker = video_out.as_ref().map_or(&out, |(v, _)| v);
+        let got = loop {
+            let video_eos = video_out.as_ref().is_some_and(|(v, _)| lock(&v.0).eos);
+            let exposed = no_more_pads.load(Ordering::SeqCst);
+            // Not held over `extras_done`, which takes the same lock.
+            let first_linked = lock(&pads).first.is_some();
+            {
+                let mut o = lock(&out.0);
+                if video_out.is_none() {
+                    if o.eos && extras_done() {
+                        break std::mem::take(&mut *o);
+                    }
+                    // Before the error check: an object with no audio leaves
+                    // every pad of the demuxer unlinked, and the demuxer may
+                    // report that as an error before or after it announces its
+                    // last pad.
+                    if exposed && !has_audio.load(Ordering::SeqCst) {
+                        break SinkOut::default();
+                    }
+                } else if video_eos && exposed && (!first_linked || o.eos) && extras_done() {
+                    // Only linked audio is waited for: audio that is not AAC
+                    // never reaches the end of its appsink.
                     break std::mem::take(&mut *o);
                 }
-                // Before the error check: an object with no audio leaves every
-                // pad of the demuxer unlinked, and the demuxer may report that
-                // as an error before or after it announces its last pad.
-                if no_more_pads.load(Ordering::SeqCst) && !has_audio.load(Ordering::SeqCst) {
-                    break SinkOut::default();
-                }
+            }
+            // No H.264 (no end of stream would ever come): fail now.
+            if video_out.is_some() && exposed && !video_linked() {
+                return Err("no H.264 video in the object".into());
+            }
+            if let Some(e) = errors.take() {
+                return Err(e.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("no end of audio or video stream in time".into());
+            }
+            let guard = lock(&waker.0);
+            drop(
+                waker
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(5))
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        };
+        let video = match &video_out {
+            Some((v, first_pts)) => {
                 if let Some(e) = errors.take() {
                     return Err(e.into());
                 }
-                if Instant::now() >= deadline {
-                    return Err("no end of audio stream in time".into());
-                }
-                o = out
-                    .1
-                    .wait_timeout(o, Duration::from_millis(5))
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
+                let got = std::mem::take(&mut *lock(&v.0));
+                Some(Demuxed {
+                    caps: got.caps.ok_or("no access units demuxed")?,
+                    units: got.frames.into_iter().map(|(_, b)| b).collect(),
+                    first_pts: Some(first_pts.load(Ordering::Relaxed)).filter(|p| *p != u64::MAX),
+                })
             }
+            None => None,
         };
         let to_frames = |s: SinkOut| -> Vec<CodedFrame> {
             s.frames
@@ -1675,12 +1937,13 @@ pub fn demux_audio(
         while tracks.last().is_some_and(|t| t.is_empty()) {
             tracks.pop();
         }
-        Ok(DemuxedAudio {
+        let audio = DemuxedAudio {
             tracks,
             discarded,
             extra_branches,
             unmatched,
-        })
+        };
+        Ok((video, audio))
     })();
     if result.is_ok() {
         let _ = pipeline.set_state(gst::State::Null);
@@ -2438,6 +2701,65 @@ pub(super) mod tests {
         assert_eq!(pick_memory(Some("system"), all, all), System);
         assert_eq!(pick_memory(Some("gl"), all, all), Gl);
         assert_eq!(pick_memory(Some("cuda"), only(Gl), all), System);
+    }
+
+    /// The pool count of #1939: each uncopied buffer once, however often its
+    /// pool hands it out; copied ones not at all.
+    #[test]
+    fn a_pool_buffer_the_store_keeps_uncopied_is_counted_once() {
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        const N: usize = 5;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let pool_of_size = |max: u32| {
+            let pool = gst::BufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), SIZE, 0, max);
+            pool.set_config(config).unwrap();
+            pool.set_active(true).unwrap();
+            pool
+        };
+        // N buffers out at once, kept as the appsink keeps them, then let go.
+        let round = |pool: &gst::BufferPool, tally: &PoolTally| {
+            let out: Vec<_> = (0..N)
+                .map(|_| {
+                    let b = pool.acquire_buffer(None).unwrap();
+                    keep(b, Some(caps.as_ref()), true, Some(tally)).unwrap()
+                })
+                .collect();
+            drop(out);
+        };
+        let counted = WorkerPool::default();
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let unbounded = pool_of_size(0);
+        round(&unbounded, &tally);
+        round(&unbounded, &tally);
+        assert_eq!(counted.figures(), (N, N as u64 * u64::from(SIZE)));
+
+        // Another pool: the count starts again.
+        let next = pool_of_size(0);
+        let b = next.acquire_buffer(None).unwrap();
+        let kept = keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap();
+        assert_eq!(counted.figures(), (1, u64::from(SIZE)));
+        drop(kept);
+
+        // The decoder closes: nothing, whatever its callback still gets.
+        counted.close();
+        round(&next, &tally);
+        assert_eq!(counted.figures(), (0, 0));
+
+        // Out of a bounded pool every buffer is copied, so none is counted.
+        let tally = PoolTally::default();
+        counted.open(&tally);
+        let bounded = pool_of_size(N as u32);
+        round(&bounded, &tally);
+        assert_eq!(counted.figures(), (0, 0));
+
+        for pool in [unbounded, next, bounded] {
+            pool.set_active(false).unwrap();
+        }
     }
 
     #[test]
