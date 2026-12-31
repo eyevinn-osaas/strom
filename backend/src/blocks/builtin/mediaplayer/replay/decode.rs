@@ -29,6 +29,7 @@
 use super::super::pcr::bridge_pcr_holes;
 use super::audio::TrackPieces;
 use super::cuda_contexts::{CudaContexts, SessionContexts};
+use super::cuda_share::SessionShare;
 use super::grid::FrameGrid;
 use super::source::Segment;
 use super::track_ids::{free_index, pid_from_pad_name, TrackIds};
@@ -611,6 +612,16 @@ impl SegmentDecoder {
         self.session.is_some()
     }
 
+    /// Give up the open decoder, for the caller to drop. The next decode makes
+    /// a new one.
+    pub fn take_session(&mut self) -> Option<DecoderSession> {
+        let session = self.session.take();
+        if session.is_some() {
+            self.pool.close();
+        }
+        session
+    }
+
     /// Decode one segment held in memory. Fails on a pipeline error, or when
     /// the stream has not ended within `timeout`.
     pub fn decode(
@@ -821,7 +832,7 @@ impl PoolBuffers {
                 ..Self::default()
             };
         }
-        if self.buffers.insert(b.as_ptr() as usize) {
+        if self.buffers.insert(picture_address(b)) {
             self.bytes += b.size() as u64;
         }
     }
@@ -850,6 +861,24 @@ impl WorkerPool {
         let counted = lock(&tally);
         (counted.buffers.len(), counted.bytes)
     }
+}
+
+/// The address a picture is counted and compared by.
+pub(super) fn picture_address(b: &gst::BufferRef) -> usize {
+    b.as_ptr() as usize
+}
+
+/// The buffers in the open decoders' `pools`, and the spare ones of them:
+/// those at none of the `held` pictures' addresses (#2117).
+pub(super) fn pool_and_spare(pools: &[WorkerPool], held: &HashSet<usize>) -> (usize, usize) {
+    let (mut buffers, mut spare) = (0, 0);
+    for pool in pools {
+        let tally = Arc::clone(&lock(&pool.0));
+        let counted = lock(&tally);
+        buffers += counted.buffers.len();
+        spare += counted.buffers.difference(held).count();
+    }
+    (buffers, spare)
 }
 
 /// The buffer to keep of an appsink's `b`: a copy when `own_pooled` and
@@ -929,7 +958,7 @@ impl ErrorSlot {
     /// A bus has one sync handler, so this one also forwards the GL context
     /// messages to the flow `gl_anchor` is in, as
     /// [`crate::gst::context_forward::install`] would. `cuda` sees each
-    /// message first, to count CUDA contexts (#2116).
+    /// message first, to count CUDA contexts and to share them (#2116).
     fn install(
         pipeline: &gst::Pipeline,
         gl_anchor: Option<&gst::Element>,
@@ -1224,6 +1253,9 @@ pub struct DecoderSession {
     /// The decoder's CUDA contexts in the count, while the session lives:
     /// dropped after [`Drop::drop`] has taken the pipeline to NULL.
     _cuda_contexts: SessionContexts,
+    /// Holds the CUDA context shared with the flow's other sessions (CUDA
+    /// memory in a flow only), let go after the pipeline is at NULL.
+    cuda_share: Option<SessionShare>,
 }
 
 impl DecoderSession {
@@ -1262,7 +1294,7 @@ impl DecoderSession {
     }
 
     /// A session around a decoder element made by the caller.
-    fn with_decoder(
+    pub(super) fn with_decoder(
         dec: gst::Element,
         memory: FrameMemory,
         flow_anchor: Option<&gst::Element>,
@@ -1314,9 +1346,20 @@ impl DecoderSession {
         // GL memory is only usable in the GL context that made it, or one
         // shared with it: the decoder takes the flow's.
         let gl_anchor = flow_anchor.filter(|_| memory == FrameMemory::Gl);
+        let cuda_share = cuda_contexts
+            .flow()
+            .filter(|_| memory == FrameMemory::Cuda)
+            .map(SessionShare::new);
         let cuda_contexts = cuda_contexts.session();
-        let errors =
-            ErrorSlot::install(&pipeline, gl_anchor, Some(Box::new(cuda_contexts.noter())))?;
+        let note = cuda_contexts.noter();
+        let answer = cuda_share.as_ref().map(SessionShare::answerer);
+        let cuda: MessageNoter = Box::new(move |msg: &gst::Message| {
+            note(msg);
+            if let Some(answer) = &answer {
+                answer(msg);
+            }
+        });
+        let errors = ErrorSlot::install(&pipeline, gl_anchor, Some(cuda))?;
         threads.install(&pipeline);
         let session = Self {
             pipeline,
@@ -1328,11 +1371,15 @@ impl DecoderSession {
             caps: None,
             used: false,
             _cuda_contexts: cuda_contexts,
+            cuda_share,
         };
         session
             .pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| e.to_string())?;
+        if let Some(share) = &session.cuda_share {
+            share.opened();
+        }
         session
             .feed
             .set_active(true)
@@ -2876,6 +2923,72 @@ pub(super) mod tests {
         assert_eq!(counted.figures(), (0, 0));
 
         for pool in [unbounded, next, bounded] {
+            pool.set_active(false).unwrap();
+        }
+    }
+
+    /// The spare count of #2117: the buffers of the open pools that no held
+    /// picture is in.
+    #[test]
+    fn a_pool_buffer_with_no_stored_picture_is_spare() {
+        use std::collections::BTreeMap;
+        use std::io::Write as _;
+        gst::init().unwrap();
+        const SIZE: u32 = 4096;
+        const N: usize = 400;
+        const GONE: usize = 30;
+        // Device caps over system memory: the copy rule reads only the caps.
+        let caps = FrameMemory::Cuda.nv12();
+        let unbounded = || {
+            let pool = gst::BufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), SIZE, 0, 0);
+            pool.set_config(config).unwrap();
+            pool.set_active(true).unwrap();
+            pool
+        };
+        let (own, other) = (unbounded(), unbounded());
+        let pools = [WorkerPool::default(), WorkerPool::default()];
+        let tally = PoolTally::default();
+        pools[0].open(&tally);
+        let mut stored: BTreeMap<usize, gst::Buffer> = (0..N)
+            .map(|i| {
+                let b = own.acquire_buffer(None).unwrap();
+                let kept = keep(b, Some(caps.as_ref()), true, Some(&tally)).unwrap();
+                (i, kept)
+            })
+            .collect();
+        let held = |stored: &BTreeMap<usize, gst::Buffer>| -> HashSet<usize> {
+            stored.values().map(|b| picture_address(b)).collect()
+        };
+        // Every buffer holds a picture.
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, 0));
+
+        // Some are let go: their buffers stay in the pool.
+        stored.retain(|i, _| *i >= GONE);
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, GONE));
+
+        // A stored picture from another pool takes nothing off.
+        stored.insert(N, other.acquire_buffer(None).unwrap());
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (N, GONE));
+
+        let started = Instant::now();
+        let figures = pool_and_spare(&pools, &held(&stored));
+        let took = started.elapsed();
+        assert_eq!(figures, (N, GONE));
+        writeln!(
+            std::io::stderr(),
+            "spare count of {} stored pictures over {N} pool buffers: {took:?}",
+            stored.len()
+        )
+        .unwrap();
+
+        // The decoder closes: its pool is gone.
+        pools[0].close();
+        assert_eq!(pool_and_spare(&pools, &held(&stored)), (0, 0));
+
+        drop(stored);
+        for pool in [own, other] {
             pool.set_active(false).unwrap();
         }
     }

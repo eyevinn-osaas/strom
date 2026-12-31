@@ -5,7 +5,8 @@
 //! - Decode workers turn whole segments whose bytes have arrived into decoded
 //!   frames placed on the group's TAI frame grid.
 //! - A scheduler keeps the segments around the cursor decoded, ahead in the
-//!   direction of travel, and evicts the rest.
+//!   direction of travel, and evicts the rest. Once playback has ended, the
+//!   player frees all but the picture shown (`ended`).
 //! - The output tick runs on the flow clock, one frame period at a time. Each
 //!   tick asks the group timeline for the frame at that running time and
 //!   pushes the cached frame, restamped with the tick's running time and
@@ -71,7 +72,9 @@ use std::time::{Duration, Instant};
 use strom_types::replay::ReplayTransition;
 use tracing::{debug, info, warn};
 
+mod ended;
 mod holding;
+mod jobs;
 mod lane;
 #[cfg(test)]
 pub(super) mod lane_watch;
@@ -98,7 +101,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Default budget for one player's decoded frames (1080p NV12 is about
 /// 3 MB a frame), in the memory they are decoded into: GPU memory when the
 /// frames are in CUDA or GL memory. `STROM_REPLAY_DECODED_MB` overrides it.
-/// Per player, on top of the coded budget (see `cache.rs`).
+/// Per player, on top of the coded budget (see `cache.rs`). A live video
+/// transition's pictures come out of it too, and one that does not fit is
+/// shortened or cut: estimates per side of a 1000 ms mix, not measured, are
+/// 160 MB at 1080p50 and 630 MB at 2160p50, so 2160p needs a higher value.
 const DEFAULT_DECODED_BUDGET_MB: u64 = 768;
 /// Decode workers per player, each with its own long-lived decoder.
 const DECODE_WORKERS: usize = 2;
@@ -145,9 +151,17 @@ struct FrameStore {
     /// The segments' audio, on the same timeline, kept and evicted with
     /// their frames (its bytes count in the segment's).
     audio: AudioStore,
+    /// A segment cut down to the one picture kept when playback ended (see
+    /// `ended`): it is decoded again when wanted.
+    stub: Option<i64>,
 }
 
 impl FrameStore {
+    /// Whether the segment that starts at `start` needs no decode.
+    fn is_decoded(&self, start: i64) -> bool {
+        self.segments.contains_key(&start) && self.stub != Some(start)
+    }
+
     /// Drop the segments not in `keep` and their frames, returned so they
     /// can be freed outside the lock. A frame in the span of a segment that
     /// stays may be that segment's too (overlapping segments): it stays, or
@@ -164,6 +178,7 @@ impl FrameStore {
         self.audio_done.retain(|k, _| keep.contains(k));
         self.tails.retain(|k, _| keep.contains(k));
         self.audio.evict_except(keep);
+        self.stub = self.stub.filter(|k| keep.contains(k));
         let kept: Vec<(i64, i64)> = self.segments.values().map(|d| (d.first, d.last)).collect();
         let mut doomed = Vec::new();
         for d in evict {
@@ -218,8 +233,8 @@ impl FrameStore {
     /// Decoded size of a segment, or an estimate.
     fn size_of(&self, seg: &Segment) -> u64 {
         match self.segments.get(&seg.start_ns) {
-            Some(d) => d.bytes,
-            None => (self.bytes_per_s * seg.duration_ns() as f64 / 1e9) as u64,
+            Some(d) if self.is_decoded(seg.start_ns) => d.bytes,
+            _ => (self.bytes_per_s * seg.duration_ns() as f64 / 1e9) as u64,
         }
     }
 }
@@ -396,9 +411,12 @@ pub struct ReplayPlayer {
     transition_bytes: Arc<AtomicU64>,
     /// What the player holds, for the log (see [`holding`]).
     holding: Holding,
+    /// How often playback has ended and the workers were asked to close
+    /// their decoders (see `ended`).
+    decoder_closes: AtomicU64,
     /// The one release thread, made when there is first something to free
     /// (see [`release`]).
-    releaser: Mutex<Option<release::Releaser>>,
+    releaser: Mutex<release::Release>,
     /// Output frame rate; `None` = the source's own rate.
     output_rate: Option<(u32, u32)>,
     /// Offline: the clips to play back to back, once, on the frame counter.
@@ -443,6 +461,9 @@ impl ReplayPlayer {
         if let Some((n, d)) = output_rate {
             stats.set_output_rate(n, d);
         }
+        let holding = Holding::default();
+        let stored = Arc::clone(&holding.stored);
+        stats.set_picture_count(Box::new(move || stored.figures()));
         timeline.register_player(&stats);
         if !clips.is_empty() {
             timeline.use_counter();
@@ -495,7 +516,8 @@ impl ReplayPlayer {
                 .unwrap_or(DEFAULT_DECODED_BUDGET_MB)
                 .saturating_mul(1 << 20),
             transition_bytes: Arc::default(),
-            holding: Holding::default(),
+            holding,
+            decoder_closes: AtomicU64::new(0),
             releaser: Mutex::default(),
             output_rate,
             clips,
@@ -511,6 +533,12 @@ impl ReplayPlayer {
             player.stats.set_control(control);
         }
         player
+    }
+
+    /// Let the player's CUDA decoders share a context with those of the other
+    /// players of `flow` (#2116). Before `start`.
+    pub(super) fn share_cuda_contexts(&self, flow: strom_types::FlowId) {
+        self.holding.cuda_contexts.share_in(flow);
     }
 
     /// Count a lane for the log (see [`holding`]).
@@ -551,7 +579,7 @@ impl ReplayPlayer {
         }
         self.current().spawn();
         let (tx, rx) = mpsc::channel::<DecodeJob>();
-        let rx = Arc::new(Mutex::new(rx));
+        let rx = Arc::new(jobs::JobQueue::new(rx));
         for w in 0..self.workers {
             let pool = self.holding.worker_pool(w);
             let me = Arc::clone(self);
@@ -624,7 +652,7 @@ impl ReplayPlayer {
 
     // --- decoding -----------------------------------------------------------
 
-    fn decode_worker(self: Arc<Self>, rx: Arc<Mutex<mpsc::Receiver<DecodeJob>>>, pool: WorkerPool) {
+    fn decode_worker(self: Arc<Self>, rx: Arc<jobs::JobQueue<DecodeJob>>, pool: WorkerPool) {
         // One long-lived decoder per worker, kept across segments.
         let anchor = self.appsrc.upgrade().map(|a| a.upcast::<gst::Element>());
         let mut decoder =
@@ -635,9 +663,14 @@ impl ReplayPlayer {
         drop(anchor);
         // Counts this worker's decoder while it has one open.
         let mut open: Option<OpenDecoder> = None;
+        let mut closes = 0;
         while self.alive() {
-            let job = lock(&rx).recv_timeout(Duration::from_millis(100));
-            let (lane, seg) = match job {
+            let asked = self.decoder_closes.load(Ordering::Acquire);
+            if asked != closes {
+                closes = asked;
+                self.close_ended_decoder(&mut decoder, &mut open);
+            }
+            let (lane, seg) = match jobs::next_job(&rx) {
                 Ok(j) => j,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -876,6 +909,9 @@ impl ReplayPlayer {
                 None => store.tails.remove(&seg.start_ns),
             };
             store.layouts.insert(seg.start_ns, decoded.caps.clone());
+            if store.stub == Some(seg.start_ns) {
+                store.stub = None;
+            }
             let (before, added) = (store.frames.len(), frames.len());
             store.frames.extend(frames);
             // A picture stored at the same time already is dropped here,
@@ -1072,6 +1108,7 @@ impl ReplayPlayer {
 
     fn scheduler(self: Arc<Self>, tx: mpsc::Sender<DecodeJob>) {
         let mut idle = IdleEdge::default();
+        let mut ended = ended::EndedWindow::default();
         while self.alive() {
             // Playback only: an export says what it holds when it stops.
             let busy = self.holding.busy.load(Ordering::Acquire);
@@ -1080,6 +1117,10 @@ impl ReplayPlayer {
             }
             self.prepare_queued();
             let (current, pending) = self.lanes();
+            if self.rest_if_ended(&mut ended, &current, pending.is_some()) {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             // The source switched to first: it is what the picture waits
             // for. Two sources share the budget.
             let lanes: Vec<Arc<Lane>> = pending.into_iter().chain([current]).collect();
@@ -1158,7 +1199,7 @@ impl ReplayPlayer {
             let others = busy.saturating_sub(inflight.len());
             let jobs = pick_decodes(
                 &wanted,
-                |k| decoded.segments.contains_key(&k) || store.bytes(k).is_none(),
+                |k| decoded.is_decoded(k) || store.bytes(k).is_none(),
                 &mut inflight,
                 &failed,
                 self.workers.saturating_sub(others),
