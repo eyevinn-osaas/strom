@@ -19,7 +19,10 @@
 use super::release::Retired;
 use super::tick_times::PictureTimes;
 use super::transitions::clip_ticks;
-use super::video::{blend_pictures, caps_memory, fit_picture, fits_into, BudgetWait, Pictures};
+use super::video::{
+    blend_pictures, caps_memory, fit_picture, fits_into, ready_blender, ready_fitter, BudgetWait,
+    Pictures,
+};
 use super::*;
 use crate::blocks::builtin::mediaplayer::replay::timeline::{AudioLine, EndAction, QueueItem};
 use crate::blocks::builtin::mediaplayer::replay::video_gl::{GlBlender, GlFitter};
@@ -28,6 +31,9 @@ use crate::blocks::builtin::mediaplayer::replay::video_transition::{
 };
 use std::sync::atomic::{AtomicU8, AtomicUsize};
 use strom_types::replay::ReplayVideoTransitionType;
+
+mod why;
+use why::End;
 
 /// How far the cursor may be from where play would have taken it.
 const TOLERANCE_NS: f64 = 5_000_000.0;
@@ -49,6 +55,17 @@ struct Cost {
     max: Duration,
     fit_max: Duration,
     blend_max: Duration,
+    tally: Tally,
+}
+
+/// The frames of transitions taken, each counted once.
+#[derive(Default)]
+struct Tally {
+    /// The length of the windows that were drawn.
+    planned: i64,
+    drawn: u32,
+    /// Of `drawn`, those without the other picture they needed.
+    without: u32,
 }
 
 impl Cost {
@@ -62,20 +79,24 @@ impl Cost {
     /// Log the totals, if there are any, and start over.
     fn report(&mut self, block_id: &str) {
         let c = std::mem::take(self);
-        if c.ticks == 0 {
+        if c.ticks == 0 && c.tally.drawn == 0 {
             return;
         }
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         info!(
             "Replay {}: video transition or fade rendered on {} ticks: mean {:.1} ms, \
-             max {:.1} ms (fit max {:.1} ms, blend max {:.1} ms), {} over one period",
+             max {:.1} ms (fit max {:.1} ms, blend max {:.1} ms), {} over one period; \
+             transitions drawn on {} of {} planned ticks, {} without the other picture",
             block_id,
             c.ticks,
-            ms(c.total) / f64::from(c.ticks),
+            ms(c.total) / f64::from(c.ticks.max(1)),
             ms(c.max),
             ms(c.fit_max),
             ms(c.blend_max),
-            c.over_period
+            c.over_period,
+            c.tally.drawn,
+            c.tally.planned,
+            c.tally.without
         );
     }
 }
@@ -183,15 +204,20 @@ struct Join {
     seen: (i64, i64),
     /// The incoming clip plays.
     crossed: bool,
+    /// The frames of the window drawn, and the latest of them.
+    drawn: u32,
+    drawn_frame: Option<i64>,
+    /// Why it was let go, until that is said.
+    ended: Option<End>,
 }
 
 impl Join {
-    /// Take this tick; `false` when the transition is over, or play left it
+    /// Take this tick; an error when the transition is over, or play left it
     /// (a seek, another cue or speed, the queued clip removed, a source that
     /// has no picture): a cut.
-    fn follow(&mut self, t: &VideoTick) -> bool {
+    fn follow(&mut self, t: &VideoTick) -> Result<(), End> {
         if t.switching {
-            return false;
+            return Err(End::SwitchWaiting);
         }
         let crossing = !self.crossed && t.seq == self.next.seq;
         self.crossed |= crossing;
@@ -200,39 +226,49 @@ impl Join {
         } else {
             (self.from, self.out_speed)
         };
-        if t.seq != seq || !t.at_speed(speed) || (!crossing && !t.follows(self.seen, speed)) {
-            return false;
+        if t.seq != seq {
+            return Err(End::Cue);
+        }
+        if !t.at_speed(speed) {
+            return Err(End::Speed);
+        }
+        if !crossing && !t.follows(self.seen, speed) {
+            return Err(End::Seek);
         }
         let Some(region) = t.line.region else {
-            return false;
+            return Err(End::Cue);
         };
         if self.crossed {
             if !t.has_picture {
-                return false;
+                return Err(End::NoIncomingPicture);
             }
             self.frame = t.frames(t.tai - region.start, speed);
         } else {
             let Some(next) = t.line.next.as_ref().filter(|n| same_video(n, &self.next)) else {
-                return false;
+                return Err(End::ClipRemoved);
             };
             // Replaced by the same clip: it is the one to come.
             self.next = Arc::clone(next);
             if region.end != self.out_end {
-                return false;
+                return Err(End::OutMoved);
             }
             if t.speed != 0.0 {
                 let Some(ends_at) = t.line.ends_at else {
-                    return false;
+                    return Err(End::OutMoved);
                 };
                 let end = t.tai as f64 + t.speed * (ends_at - t.rt) as f64;
                 if (end - self.end_tai as f64).abs() > TOLERANCE_NS {
-                    return false;
+                    return Err(End::OutMoved);
                 }
                 self.frame = t.to_end(ends_at);
             }
         }
         self.seen = (t.rt, t.tai);
-        self.frame < self.window.end
+        if self.frame < self.window.end {
+            Ok(())
+        } else {
+            Err(End::Over)
+        }
     }
 
     /// The pictures of the clip the player does not show on `frame`, and the
@@ -324,6 +360,8 @@ pub(super) struct LiveShaper {
     /// Transitions that have ended, with their pictures: for [`LiveVideo`] to
     /// free off the tick.
     retired: Vec<Join>,
+    /// The frames taken since [`LiveVideo`] last added them to its cost.
+    tally: Tally,
 }
 
 impl LiveShaper {
@@ -332,14 +370,18 @@ impl LiveShaper {
         let mut i = 0;
         while i < self.joins.len() {
             let j = &mut self.joins[i];
-            if j.follow(t) {
-                if let Some(r) = t.line.region.filter(|_| j.crossed) {
-                    self.done = (j.next.seq, r.start, j.window.end);
+            match j.follow(t) {
+                Ok(()) => {
+                    if let Some(r) = t.line.region.filter(|_| j.crossed) {
+                        self.done = (j.next.seq, r.start, j.window.end);
+                    }
+                    i += 1;
                 }
-                i += 1;
-            } else {
-                let over = self.joins.remove(i);
-                self.retired.push(over);
+                Err(end) => {
+                    let mut over = self.joins.remove(i);
+                    over.ended = Some(end);
+                    self.retired.push(over);
+                }
             }
         }
         self.tick_fade_in(t);
@@ -347,12 +389,22 @@ impl LiveShaper {
         let mut shape = Shape::default();
         let join = self
             .joins
-            .iter()
+            .iter_mut()
             .find_map(|j| j.window.composite(j.frame).map(|op| (j, op)));
         if let Some((j, op)) = join {
             let incoming_shown = j.frame >= 0;
             let need = op.blend.is_some() || op.incoming != incoming_shown;
             let other = need.then(|| j.other(t.period_ns())).flatten();
+            // A pause takes the same frame again.
+            if j.drawn_frame != Some(j.frame) {
+                if j.drawn == 0 {
+                    self.tally.planned += j.window.end - j.window.start;
+                }
+                j.drawn_frame = Some(j.frame);
+                j.drawn += 1;
+                self.tally.drawn += 1;
+                self.tally.without += u32::from(need && other.is_none());
+            }
             if !need || other.is_some() {
                 let (other, other_caps) = other.unzip();
                 shape = Shape {
@@ -584,6 +636,9 @@ impl LiveShaper {
             frame: need.frame,
             seen: (t.rt, t.tai),
             crossed: false,
+            drawn: 0,
+            drawn_frame: None,
+            ended: None,
         };
         // Pictures that differ in more than their size are not blended: a
         // cut.
@@ -760,6 +815,8 @@ pub(super) struct LiveVideo {
     fitter: Option<GlFitter>,
     /// The speed on the tick before.
     speed: f64,
+    /// The tick before, for why pictures are asked for late.
+    before: Option<why::Before>,
     cost: Cost,
     /// The player's, for the log.
     block_id: String,
@@ -808,6 +865,7 @@ impl LiveVideo {
         self.retire_shaper();
         self.retire_gl();
         self.speed = 0.0;
+        self.before = None;
         self.cost = Cost::default();
         self.times = PictureTimes::default();
         self.hand_over(player);
@@ -869,7 +927,7 @@ impl LiveVideo {
         self.read_ahead(player, t, caps);
         self.times.read_ahead = started.elapsed();
         let started = Instant::now();
-        let shape = self.shaper.tick(t);
+        let shape = self.shaper_tick(t, &player.stats);
         self.times.shaper = started.elapsed();
         let layout = in_layout(caps, shape.held.as_ref().unwrap_or(shown_caps), t.rate);
         if shape.op == Composite::default() && same_layout(shown_caps, &layout) {
@@ -880,6 +938,7 @@ impl LiveVideo {
             }
             return (shown.clone(), layout);
         }
+        self.times.first_tick = self.cost.ticks == 0;
         let started = Instant::now();
         let rendered = self.render(player, &shape, shown, shown_caps, &layout);
         self.times.render = started.elapsed();
@@ -900,6 +959,22 @@ impl LiveVideo {
         }
     }
 
+    /// [`LiveShaper::tick`], with the frames it took counted and a
+    /// transition it ended early said.
+    fn shaper_tick(&mut self, t: &VideoTick, stats: &PlayerStats) -> Shape {
+        let shape = self.shaper.tick(t);
+        let tally = std::mem::take(&mut self.shaper.tally);
+        self.cost.tally.planned += tally.planned;
+        self.cost.tally.drawn += tally.drawn;
+        self.cost.tally.without += tally.without;
+        for join in &mut self.shaper.retired {
+            if let Some(end) = join.ended.take() {
+                why::log_end(&self.block_id, stats, join, end);
+            }
+        }
+        shape
+    }
+
     /// The picture `shape` makes of `shown`, in `layout`.
     fn render(
         &mut self,
@@ -911,13 +986,13 @@ impl LiveVideo {
     ) -> Result<gst::Buffer, String> {
         self.retire_replaced_gl(shape, shown_caps, layout);
         let started = Instant::now();
-        let shown = fit_picture(&mut self.fitter, player, shown_caps, layout, shown)?;
+        let shown = self.fit_timed(player, shown_caps, layout, shown)?;
         if shape.op == Composite::default() {
             self.cost.fit_max = self.cost.fit_max.max(started.elapsed());
             return Ok(shown);
         }
         let other = match shape.other.as_ref().zip(shape.other_caps.as_ref()) {
-            Some((b, from)) => Some(fit_picture(&mut self.fitter, player, from, layout, b)?),
+            Some((b, from)) => Some(self.fit_timed(player, from, layout, b)?),
             None => None,
         };
         let other = other.as_ref().unwrap_or(&shown);
@@ -928,9 +1003,30 @@ impl LiveVideo {
             None => (other, other),
         };
         let started = Instant::now();
+        ready_blender(&mut self.gl, player, layout)?;
+        self.times.gl_setup += started.elapsed();
+        let blending = Instant::now();
         let blended = blend_pictures(&mut self.gl, player, layout, first, second, &shape.op);
+        self.times.blend = blending.elapsed();
         self.cost.blend_max = self.cost.blend_max.max(started.elapsed());
         blended
+    }
+
+    /// [`fit_picture`], with making its fitter timed apart from the fit.
+    fn fit_timed(
+        &mut self,
+        player: &ReplayPlayer,
+        from: &gst::Caps,
+        to: &gst::Caps,
+        picture: &gst::Buffer,
+    ) -> Result<gst::Buffer, String> {
+        let started = Instant::now();
+        ready_fitter(&mut self.fitter, player, from, to)?;
+        self.times.gl_setup += started.elapsed();
+        let started = Instant::now();
+        let fitted = fit_picture(&mut self.fitter, player, from, to, picture);
+        self.times.fit += started.elapsed();
+        fitted
     }
 
     /// Retire the blender or fitter that rendering `shape` into `layout`
@@ -979,6 +1075,7 @@ impl LiveVideo {
     ) {
         let steady = (t.speed - self.speed).abs() < 1e-9;
         self.speed = t.speed;
+        let before = self.before.replace(why::Before::of(t));
         // Looked at before the next transition's need, which would replace the
         // request without a word.
         let late = self
@@ -1010,6 +1107,14 @@ impl LiveVideo {
                 && ((r.need.end_tai - need.end_tai) as f64).abs() <= TOLERANCE_NS
         });
         if !same {
+            why::log_ask(
+                &self.block_id,
+                self.request.as_ref(),
+                before,
+                t,
+                &need,
+                &out_uri,
+            );
             let mut request = Request {
                 need: need.clone(),
                 out_uri,
